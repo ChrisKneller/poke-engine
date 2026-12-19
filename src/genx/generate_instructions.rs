@@ -1,7 +1,7 @@
 use super::abilities::{
     ability_after_damage_hit, ability_before_move, ability_end_of_turn,
     ability_modify_attack_against, ability_modify_attack_being_used, ability_on_switch_in,
-    ability_on_switch_out, Abilities,
+    ability_on_switch_out, ignores_target_ability, Abilities,
 };
 use super::choice_effects::{
     charge_choice_to_volatile, choice_after_damage_hit, choice_before_move, choice_hazard_clear,
@@ -682,11 +682,12 @@ fn get_instructions_from_volatile_statuses(
     }
 
     if volatile_status.volatile_status == PokemonVolatileStatus::YAWN
-        && immune_to_status(
+        && immune_to_status_for_choice(
             state,
-            &MoveTarget::Opponent,
+            &volatile_status.target,
             &target_side,
             &PokemonStatus::SLEEP,
+            Some(attacker_choice),
         )
     {
         return;
@@ -779,12 +780,29 @@ pub fn immune_to_status(
     target_side_ref: &SideReference,
     status: &PokemonStatus,
 ) -> bool {
+    immune_to_status_for_choice(state, status_target, target_side_ref, status, None)
+}
+
+fn immune_to_status_for_choice(
+    state: &State,
+    status_target: &MoveTarget,
+    target_side_ref: &SideReference,
+    status: &PokemonStatus,
+    choice: Option<&Choice>,
+) -> bool {
     let (target_side, attacking_side) = state.get_both_sides_immutable(target_side_ref);
     let target_pkmn = target_side.get_active_immutable();
     let attacking_pkmn = attacking_side.get_active_immutable();
+    let target_ability = if status_target == &MoveTarget::Opponent
+        && choice.is_some_and(|c| ignores_target_ability(attacking_pkmn, c, &target_pkmn.ability))
+    {
+        Abilities::NONE
+    } else {
+        target_pkmn.ability
+    };
 
     // General Status Immunity
-    match target_pkmn.ability {
+    match target_ability {
         Abilities::SHIELDSDOWN => return target_pkmn.hp > target_pkmn.maxhp / 2,
         Abilities::PURIFYINGSALT => return true,
         Abilities::COMATOSE => return true,
@@ -814,11 +832,11 @@ pub fn immune_to_status(
                         Abilities::WATERBUBBLE,
                         Abilities::THERMALEXCHANGE,
                     ]
-                    .contains(&target_pkmn.ability)
+                    .contains(&target_ability)
             }
             PokemonStatus::FREEZE => {
                 target_pkmn.has_type(&PokemonType::ICE)
-                    || target_pkmn.ability == Abilities::MAGMAARMOR
+                    || target_ability == Abilities::MAGMAARMOR
                     || state.weather_is_active(&Weather::SUN)
                     || state.weather_is_active(&Weather::HARSHSUN)
             }
@@ -830,7 +848,7 @@ pub fn immune_to_status(
                         Abilities::SWEETVEIL,
                         Abilities::VITALSPIRIT,
                     ]
-                    .contains(&target_pkmn.ability)
+                    .contains(&target_ability)
                     || (status_target == &MoveTarget::Opponent
                         && target_side.has_alive_non_rested_sleeping_pkmn())
                 // sleep clause
@@ -844,18 +862,17 @@ pub fn immune_to_status(
                 feature = "champions"
             ))]
             PokemonStatus::PARALYZE => {
-                target_pkmn.has_type(&PokemonType::ELECTRIC)
-                    || target_pkmn.ability == Abilities::LIMBER
+                target_pkmn.has_type(&PokemonType::ELECTRIC) || target_ability == Abilities::LIMBER
             }
 
             #[cfg(any(feature = "gen4", feature = "gen5"))]
-            PokemonStatus::PARALYZE => target_pkmn.ability == Abilities::LIMBER,
+            PokemonStatus::PARALYZE => target_ability == Abilities::LIMBER,
 
             PokemonStatus::POISON | PokemonStatus::TOXIC => {
                 ((target_pkmn.has_type(&PokemonType::POISON)
                     || target_pkmn.has_type(&PokemonType::STEEL))
                     && attacking_pkmn.ability != Abilities::CORROSION)
-                    || [Abilities::IMMUNITY, Abilities::PASTELVEIL].contains(&target_pkmn.ability)
+                    || [Abilities::IMMUNITY, Abilities::PASTELVEIL].contains(&target_ability)
             }
             _ => false,
         }
@@ -864,6 +881,7 @@ pub fn immune_to_status(
 
 fn get_instructions_from_status_effects(
     state: &mut State,
+    choice: &Choice,
     status: &Status,
     attacking_side_reference: &SideReference,
     incoming_instructions: &mut StateInstructions,
@@ -875,7 +893,15 @@ fn get_instructions_from_status_effects(
         MoveTarget::User => target_side_ref = *attacking_side_reference,
     }
 
-    if hit_sub || immune_to_status(state, &status.target, &target_side_ref, &status.status) {
+    if hit_sub
+        || immune_to_status_for_choice(
+            state,
+            &status.target,
+            &target_side_ref,
+            &status.status,
+            Some(choice),
+        )
+    {
         return;
     }
 
@@ -1116,6 +1142,7 @@ fn get_instructions_from_secondaries(
                     Effect::Status(status) => {
                         get_instructions_from_status_effects(
                             state,
+                            attacker_choice,
                             &Status {
                                 target: secondary.target.clone(),
                                 status: status.clone(),
@@ -1489,7 +1516,12 @@ fn generate_instructions_from_damage(
             damage_dealt = cmp::min(calculated_damage, defending_pokemon.hp);
             if damage_dealt != 0 {
                 if has_endure
-                    || ((defending_pokemon.ability == Abilities::STURDY
+                    || (((defending_pokemon.ability == Abilities::STURDY
+                        && !ignores_target_ability(
+                            attacking_pokemon,
+                            choice,
+                            &defending_pokemon.ability,
+                        ))
                         || defending_pokemon.item == Items::FOCUSSASH)
                         && defending_pokemon.maxhp == defending_pokemon.hp)
                 {
@@ -2411,8 +2443,12 @@ pub fn generate_instructions_from_move(
         }
     }
 
-    let (_attacker_side, defender_side) = state.get_both_sides(&attacking_side);
+    let (attacker_side, defender_side) = state.get_both_sides(&attacking_side);
+    let attacker_active = attacker_side.get_active_immutable();
     let defender_active = defender_side.get_active();
+    let defender_blocks_crit = (defender_active.ability == Abilities::BATTLEARMOR
+        || defender_active.ability == Abilities::SHELLARMOR)
+        && !ignores_target_ability(attacker_active, choice, &defender_active.ability);
     let mut does_damage = false;
     let (mut branch_damage, mut regular_damage) = (0, 0);
     let mut branch_instructions: Option<StateInstructions> = None;
@@ -2429,9 +2465,7 @@ pub fn generate_instructions_from_move(
             let (average_non_kill_damage, num_kill_rolls) =
                 compare_health_with_damage_multiples(max_damage_dealt, defender_active.hp);
 
-            let crit_rate = if defender_active.ability == Abilities::BATTLEARMOR
-                || defender_active.ability == Abilities::SHELLARMOR
-            {
+            let crit_rate = if defender_blocks_crit {
                 0.0
             } else if choice.move_id.guaranteed_crit() {
                 1.0
@@ -2452,9 +2486,7 @@ pub fn generate_instructions_from_move(
             incoming_instructions.update_percentage(1.0 - branch_chance);
             regular_damage = average_non_kill_damage;
         } else if branch_on_damage && max_damage_dealt < defender_active.hp {
-            let crit_rate = if defender_active.ability == Abilities::BATTLEARMOR
-                || defender_active.ability == Abilities::SHELLARMOR
-            {
+            let crit_rate = if defender_blocks_crit {
                 0.0
             } else if choice.move_id.guaranteed_crit() {
                 1.0
@@ -2469,10 +2501,7 @@ pub fn generate_instructions_from_move(
             branch_damage = (max_crit_damage as f32 * 0.925) as i16;
             incoming_instructions.update_percentage(1.0 - crit_rate);
             regular_damage = (max_damage_dealt as f32 * 0.925) as i16;
-        } else if choice.move_id.guaranteed_crit()
-            && defender_active.ability != Abilities::BATTLEARMOR
-            && defender_active.ability != Abilities::SHELLARMOR
-        {
+        } else if choice.move_id.guaranteed_crit() && !defender_blocks_crit {
             regular_damage = (max_crit_damage as f32 * 0.925) as i16;
         } else {
             regular_damage = avg_damage_dealt;
@@ -3647,6 +3676,7 @@ fn run_move(
         if let Some(status) = &choice.status {
             get_instructions_from_status_effects(
                 state,
+                &choice,
                 status,
                 &attacking_side,
                 &mut instructions,

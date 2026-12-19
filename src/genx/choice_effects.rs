@@ -1005,7 +1005,8 @@ pub fn choice_before_move(
             }
         }
         Choices::EXPLOSION | Choices::SELFDESTRUCT | Choices::MISTYEXPLOSION
-            if defender.ability != Abilities::DAMP =>
+            if defender.ability != Abilities::DAMP
+                || ignores_target_ability(attacker, choice, &defender.ability) =>
         {
             let damage_amount = attacker.hp;
             instructions
@@ -1016,7 +1017,10 @@ pub fn choice_before_move(
                 }));
             attacker.hp = 0;
         }
-        Choices::MINDBLOWN if defender.ability != Abilities::DAMP => {
+        Choices::MINDBLOWN
+            if defender.ability != Abilities::DAMP
+                || ignores_target_ability(attacker, choice, &defender.ability) =>
+        {
             let damage_amount = cmp::min(attacker.maxhp / 2, attacker.hp);
             instructions
                 .instruction_list
@@ -1117,7 +1121,12 @@ pub fn choice_hazard_clear(
             }
         }
         Choices::DEFOG
-            if defending_side.get_active_immutable().ability != Abilities::GOODASGOLD =>
+            if defending_side.get_active_immutable().ability != Abilities::GOODASGOLD
+                || ignores_target_ability(
+                    attacking_side.get_active_immutable(),
+                    choice,
+                    &defending_side.get_active_immutable().ability,
+                ) =>
         {
             if state.terrain.terrain_type != Terrain::NONE {
                 instructions
