@@ -418,6 +418,17 @@ pub fn modify_choice(
                 }
             }
         }
+        Choices::TERASTARSTORM => {
+            let active = attacking_side.get_active_immutable();
+            if active.terastallized && active.tera_type == PokemonType::STELLAR {
+                attacker_choice.move_type = PokemonType::STELLAR;
+                if attacking_side.calculate_boosted_stat(PokemonBoostableStat::Attack)
+                    > attacking_side.calculate_boosted_stat(PokemonBoostableStat::SpecialAttack)
+                {
+                    attacker_choice.category = MoveCategory::Physical;
+                }
+            }
+        }
         Choices::PHOTONGEYSER => {
             if attacking_side.calculate_boosted_stat(PokemonBoostableStat::Attack)
                 > attacking_side.calculate_boosted_stat(PokemonBoostableStat::SpecialAttack)

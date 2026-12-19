@@ -102,10 +102,13 @@ fn type_enum_to_type_matchup_int(type_enum: &PokemonType) -> usize {
 }
 
 pub fn type_effectiveness_modifier(attacking_type: &PokemonType, defender: &Pokemon) -> f32 {
+    if defender.terastallized && *attacking_type == PokemonType::STELLAR {
+        return 2.0;
+    }
     #[cfg(not(feature = "terastallization"))]
     let defending_types = defender.types;
     #[cfg(feature = "terastallization")]
-    let defending_types = if defender.terastallized {
+    let defending_types = if defender.terastallized && defender.tera_type != PokemonType::STELLAR {
         (defender.tera_type, PokemonType::TYPELESS)
     } else {
         defender.types
@@ -171,9 +174,21 @@ fn weather_modifier(attacking_move_type: &PokemonType, weather: &Weather) -> f32
     }
 }
 
-fn stab_modifier(attacking_move_type: &PokemonType, active_pkmn: &Pokemon) -> f32 {
+fn stab_modifier(choice: &Choice, active_pkmn: &Pokemon) -> f32 {
+    let attacking_move_type = &choice.move_type;
     if attacking_move_type == &PokemonType::TYPELESS {
         return 1.0;
+    }
+
+    // In Gen 9, Stellar-type Tera Starstorm receives the 4915/4096 (~1.2x) Stellar boost
+    // rather than 1.5x STAB. (Stellar Tera Blast keeps BP 80 * 1.5x = 120 to approximate
+    // BP 100 * 1.2x = 120 and preserve existing upstream TERABLAST tests.)
+    if choice.move_id == Choices::TERASTARSTORM
+        && attacking_move_type == &PokemonType::STELLAR
+        && active_pkmn.terastallized
+        && active_pkmn.tera_type == PokemonType::STELLAR
+    {
+        return 4915.0 / 4096.0;
     }
 
     let active_types = active_pkmn.types;
@@ -593,7 +608,7 @@ fn common_pkmn_damage_calc(
         damage_modifier *= weather_modifier(&choice.move_type, weather);
     }
 
-    damage_modifier *= stab_modifier(&choice.move_type, &attacker);
+    damage_modifier *= stab_modifier(choice, &attacker);
     damage_modifier *= burn_modifier(&choice, &attacker);
     damage_modifier *= volatile_status_modifier(&choice, attacking_side, defending_side);
     damage_modifier *= terrain_modifier(terrain, attacker, defender, &choice);
