@@ -929,6 +929,7 @@ impl PyIterativeDeepeningResult {
 
 #[pyfunction]
 fn mcts(
+    py: Python<'_>,
     py_state: PyState,
     duration_ms: u64,
     mut iterations: u32,
@@ -936,28 +937,32 @@ fn mcts(
 ) -> PyResult<PyMctsResult> {
     let mut state: State = py_state.into();
     let duration = Duration::from_millis(duration_ms);
-    let (s1_options, s2_options) = state.root_get_all_options();
-    if s1_options.len() <= 1 {
-        iterations = 100; // if there's only one option, force a quick exit
-    }
-    let mcts_result = if threads > 1 {
-        perform_mcts_shared_tree(
-            &mut state, s1_options, s2_options, duration, iterations, threads,
-        )
-    } else {
-        perform_mcts(&mut state, s1_options, s2_options, duration, iterations)
-    };
+    let mcts_result = py.detach(|| {
+        let (s1_options, s2_options) = state.root_get_all_options();
+        if s1_options.len() <= 1 {
+            iterations = 100; // if there's only one option, force a quick exit
+        }
+        if threads > 1 {
+            perform_mcts_shared_tree(
+                &mut state, s1_options, s2_options, duration, iterations, threads,
+            )
+        } else {
+            perform_mcts(&mut state, s1_options, s2_options, duration, iterations)
+        }
+    });
 
     let py_mcts_result = PyMctsResult::from_mcts_result(mcts_result, &state);
     Ok(py_mcts_result)
 }
 
 #[pyfunction]
-fn id(py_state: PyState, duration_ms: u64) -> PyResult<PyIterativeDeepeningResult> {
+fn id(py: Python<'_>, py_state: PyState, duration_ms: u64) -> PyResult<PyIterativeDeepeningResult> {
     let mut state: State = py_state.into();
     let duration = Duration::from_millis(duration_ms);
-    let (s1_options, s2_options) = state.root_get_all_options();
-    let id_result = iterative_deepen_expectiminimax(&mut state, s1_options, s2_options, duration);
+    let id_result = py.detach(|| {
+        let (s1_options, s2_options) = state.root_get_all_options();
+        iterative_deepen_expectiminimax(&mut state, s1_options, s2_options, duration)
+    });
 
     let py_id_result =
         PyIterativeDeepeningResult::from_iterative_deepening_result(id_result, &state);
