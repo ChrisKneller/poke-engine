@@ -1,6 +1,8 @@
 #![allow(unused_variables)]
 use super::abilities::Abilities;
-use super::damage_calc::type_effectiveness_modifier;
+use super::damage_calc::{
+    is_tera_shell_active, move_type_effectiveness_modifier, type_effectiveness_modifier,
+};
 use super::generate_instructions::{apply_boost_instruction, immune_to_status};
 use super::state::Terrain;
 use crate::choices::{Choice, Choices, Effect, MoveCategory, MoveTarget, Secondary, StatBoosts};
@@ -307,9 +309,11 @@ fn damage_reduction_berry(
     choice: &mut Choice,
     berry: Items,
     pkmn_type: &PokemonType,
+    tera_shell_active: bool,
     instructions: &mut StateInstructions,
 ) {
-    if &choice.move_type == pkmn_type
+    if !tera_shell_active
+        && &choice.move_type == pkmn_type
         && type_effectiveness_modifier(pkmn_type, &defending_pkmn) > 1.0
     {
         instructions
@@ -465,6 +469,15 @@ pub fn item_before_move(
     side_ref: &SideReference,
     instructions: &mut StateInstructions,
 ) {
+    let tera_shell_active = {
+        let (atk_side_imm, def_side_imm) = state.get_both_sides_immutable(side_ref);
+        is_tera_shell_active(
+            atk_side_imm.get_active_immutable(),
+            def_side_imm.get_active_immutable(),
+            def_side_imm,
+            choice,
+        )
+    };
     let (attacking_side, defending_side) = state.get_both_sides(side_ref);
     let active_pkmn = attacking_side.get_active();
     let defending_pkmn = defending_side.get_active();
@@ -475,6 +488,7 @@ pub fn item_before_move(
             choice,
             Items::CHOPLEBERRY,
             &PokemonType::FIGHTING,
+            tera_shell_active,
             instructions,
         ),
         Items::BABIRIBERRY => damage_reduction_berry(
@@ -483,6 +497,7 @@ pub fn item_before_move(
             choice,
             Items::BABIRIBERRY,
             &PokemonType::STEEL,
+            tera_shell_active,
             instructions,
         ),
         Items::CHARTIBERRY => damage_reduction_berry(
@@ -491,6 +506,7 @@ pub fn item_before_move(
             choice,
             Items::CHARTIBERRY,
             &PokemonType::ROCK,
+            tera_shell_active,
             instructions,
         ),
         Items::CHILANBERRY => {
@@ -513,6 +529,7 @@ pub fn item_before_move(
             choice,
             Items::COBABERRY,
             &PokemonType::FLYING,
+            tera_shell_active,
             instructions,
         ),
         Items::COLBURBERRY => damage_reduction_berry(
@@ -521,6 +538,7 @@ pub fn item_before_move(
             choice,
             Items::COLBURBERRY,
             &PokemonType::DARK,
+            tera_shell_active,
             instructions,
         ),
         Items::HABANBERRY => damage_reduction_berry(
@@ -529,6 +547,7 @@ pub fn item_before_move(
             choice,
             Items::HABANBERRY,
             &PokemonType::DRAGON,
+            tera_shell_active,
             instructions,
         ),
         Items::KASIBBERRY => damage_reduction_berry(
@@ -537,6 +556,7 @@ pub fn item_before_move(
             choice,
             Items::KASIBBERRY,
             &PokemonType::GHOST,
+            tera_shell_active,
             instructions,
         ),
         Items::KEBIABERRY => damage_reduction_berry(
@@ -545,6 +565,7 @@ pub fn item_before_move(
             choice,
             Items::KEBIABERRY,
             &PokemonType::POISON,
+            tera_shell_active,
             instructions,
         ),
         Items::OCCABERRY => damage_reduction_berry(
@@ -553,6 +574,7 @@ pub fn item_before_move(
             choice,
             Items::OCCABERRY,
             &PokemonType::FIRE,
+            tera_shell_active,
             instructions,
         ),
         Items::PASSHOBERRY => damage_reduction_berry(
@@ -561,6 +583,7 @@ pub fn item_before_move(
             choice,
             Items::PASSHOBERRY,
             &PokemonType::WATER,
+            tera_shell_active,
             instructions,
         ),
         Items::PAYAPABERRY => damage_reduction_berry(
@@ -569,6 +592,7 @@ pub fn item_before_move(
             choice,
             Items::PAYAPABERRY,
             &PokemonType::PSYCHIC,
+            tera_shell_active,
             instructions,
         ),
         Items::RINDOBERRY => damage_reduction_berry(
@@ -577,6 +601,7 @@ pub fn item_before_move(
             choice,
             Items::RINDOBERRY,
             &PokemonType::GRASS,
+            tera_shell_active,
             instructions,
         ),
         Items::ROSELIBERRY => damage_reduction_berry(
@@ -585,6 +610,7 @@ pub fn item_before_move(
             choice,
             Items::ROSELIBERRY,
             &PokemonType::FAIRY,
+            tera_shell_active,
             instructions,
         ),
         Items::SHUCABERRY => damage_reduction_berry(
@@ -593,6 +619,7 @@ pub fn item_before_move(
             choice,
             Items::SHUCABERRY,
             &PokemonType::GROUND,
+            tera_shell_active,
             instructions,
         ),
         Items::TANGABERRY => damage_reduction_berry(
@@ -601,6 +628,7 @@ pub fn item_before_move(
             choice,
             Items::TANGABERRY,
             &PokemonType::BUG,
+            tera_shell_active,
             instructions,
         ),
         Items::WACANBERRY => damage_reduction_berry(
@@ -609,6 +637,7 @@ pub fn item_before_move(
             choice,
             Items::WACANBERRY,
             &PokemonType::ELECTRIC,
+            tera_shell_active,
             instructions,
         ),
         Items::YACHEBERRY => damage_reduction_berry(
@@ -617,6 +646,7 @@ pub fn item_before_move(
             choice,
             Items::YACHEBERRY,
             &PokemonType::ICE,
+            tera_shell_active,
             instructions,
         ),
         _ => {}
@@ -1085,9 +1115,12 @@ pub fn item_modify_attack_against(
         }
         Items::WEAKNESSPOLICY => {
             if attacking_choice.category != MoveCategory::Status
-                && type_effectiveness_modifier(
+                && move_type_effectiveness_modifier(
                     &attacking_choice.move_type,
+                    attacking_side.get_active_immutable(),
                     &defending_side.get_active_immutable(),
+                    defending_side,
+                    attacking_choice,
                 ) > 1.0
             {
                 attacking_choice.add_or_create_secondaries(Secondary {
@@ -1179,9 +1212,12 @@ pub fn item_modify_attack_being_used(
             }
         }
         Items::EXPERTBELT => {
-            if type_effectiveness_modifier(
+            if move_type_effectiveness_modifier(
                 &attacking_choice.move_type,
+                attacking_side.get_active_immutable(),
                 &defending_side.get_active_immutable(),
+                defending_side,
+                attacking_choice,
             ) > 1.0
             {
                 attacking_choice.base_power *= 1.2;

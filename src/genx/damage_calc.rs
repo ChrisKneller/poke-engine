@@ -101,6 +101,39 @@ fn type_enum_to_type_matchup_int(type_enum: &PokemonType) -> usize {
     }
 }
 
+pub fn is_tera_shell_active(
+    attacker: &Pokemon,
+    defender: &Pokemon,
+    defending_side: &Side,
+    choice: &Choice,
+) -> bool {
+    defender.ability == Abilities::TERASHELL
+        && defender.hp == defender.maxhp
+        && defender.maxhp > 0
+        && choice.category != MoveCategory::Status
+        && choice.category != MoveCategory::Switch
+        && choice.move_type != PokemonType::TYPELESS
+        && !defending_side
+            .volatile_statuses
+            .contains(&PokemonVolatileStatus::SUBSTITUTE)
+        && !ignores_target_ability(attacker, choice, &defender.ability)
+}
+
+pub fn move_type_effectiveness_modifier(
+    attacking_type: &PokemonType,
+    attacker: &Pokemon,
+    defender: &Pokemon,
+    defending_side: &Side,
+    choice: &Choice,
+) -> f32 {
+    let eff = type_effectiveness_modifier(attacking_type, defender);
+    if eff > 0.0 && is_tera_shell_active(attacker, defender, defending_side, choice) {
+        0.5
+    } else {
+        eff
+    }
+}
+
 pub fn type_effectiveness_modifier(attacking_type: &PokemonType, defender: &Pokemon) -> f32 {
     if defender.terastallized && *attacking_type == PokemonType::STELLAR {
         return 2.0;
@@ -589,16 +622,20 @@ fn common_pkmn_damage_calc(
     crit_damage = crit_damage.floor() + 2.0;
 
     let mut damage_modifier = 1.0;
-    if defender.terastallized && choice.move_type == PokemonType::STELLAR {
-        damage_modifier *= 2.0;
+    let mut type_eff = if defender.terastallized && choice.move_type == PokemonType::STELLAR {
+        2.0
     } else {
         let defending_types = get_defending_types(&defending_side, defender, attacker, choice);
-        damage_modifier *= if *weather == Weather::DELTASTREAM {
+        if *weather == Weather::DELTASTREAM {
             strong_winds_type_effectiveness_modifier(&choice.move_type, &defending_types)
         } else {
             _type_effectiveness_modifier(&choice.move_type, &defending_types)
-        };
+        }
+    };
+    if type_eff > 0.0 && is_tera_shell_active(attacker, defender, defending_side, choice) {
+        type_eff = 0.5;
     }
+    damage_modifier *= type_eff;
 
     if attacker.ability != Abilities::CLOUDNINE
         && attacker.ability != Abilities::AIRLOCK

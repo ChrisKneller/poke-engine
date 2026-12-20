@@ -19,11 +19,13 @@ use crate::instruction::{
     DecrementWishInstruction, HealInstruction, RemoveVolatileStatusInstruction,
     SetSecondMoveSwitchOutMoveInstruction, SetSleepTurnsInstruction, ToggleBatonPassingInstruction,
     ToggleDamageDealtHitSubstituteInstruction, ToggleMegaEvolvedInstruction,
-    ToggleShedTailingInstruction, ToggleTrickRoomInstruction,
+    ToggleOncePerBattleAbilityUsedInstruction, ToggleShedTailingInstruction,
+    ToggleTrickRoomInstruction,
 };
 use crate::instruction::{ChangeAbilityInstruction, ToggleTerastallizedInstruction};
 use crate::instruction::{DecrementFutureSightInstruction, FormeChangeInstruction};
 use crate::instruction::{DecrementPPInstruction, SetLastUsedMoveInstruction};
+use crate::pokemon::PokemonName;
 
 use super::damage_calc::calculate_futuresight_damage;
 use super::damage_calc::{calculate_damage, type_effectiveness_modifier, DamageRolls};
@@ -4023,6 +4025,100 @@ fn mega_evolve(state: &mut State, side_ref: SideReference, instructions: &mut St
     ability_on_switch_in(state, &side_ref, instructions);
 }
 
+fn apply_terastallize(
+    state: &mut State,
+    side_ref: SideReference,
+    instructions: &mut StateInstructions,
+) {
+    let active_pkmn = state.get_side(&side_ref).get_active();
+    active_pkmn.terastallized = true;
+    instructions
+        .instruction_list
+        .push(Instruction::ToggleTerastallized(
+            ToggleTerastallizedInstruction { side_ref },
+        ));
+
+    if active_pkmn.id == PokemonName::TERAPAGOS
+        || active_pkmn.id == PokemonName::TERAPAGOSTERASTAL
+    {
+        instructions
+            .instruction_list
+            .push(Instruction::FormeChange(FormeChangeInstruction {
+                side_ref,
+                name_change: PokemonName::TERAPAGOSSTELLAR as i16 - active_pkmn.id as i16,
+            }));
+        active_pkmn.id = PokemonName::TERAPAGOSSTELLAR;
+
+        if active_pkmn.ability != Abilities::TERAFORMZERO {
+            instructions
+                .instruction_list
+                .push(Instruction::ChangeAbility(ChangeAbilityInstruction {
+                    side_ref,
+                    ability_change: Abilities::TERAFORMZERO as i16 - active_pkmn.ability as i16,
+                }));
+            active_pkmn.ability = Abilities::TERAFORMZERO;
+        }
+        if active_pkmn.base_ability != Abilities::TERAFORMZERO {
+            instructions
+                .instruction_list
+                .push(Instruction::ChangeBaseAbility(ChangeAbilityInstruction {
+                    side_ref,
+                    ability_change: Abilities::TERAFORMZERO as i16
+                        - active_pkmn.base_ability as i16,
+                }));
+            active_pkmn.base_ability = Abilities::TERAFORMZERO;
+        }
+    }
+
+    let other_side = side_ref.get_other_side();
+    let opp_has_ngas = state
+        .get_side_immutable(&other_side)
+        .get_active_immutable()
+        .ability
+        == Abilities::NEUTRALIZINGGAS;
+    let should_trigger = {
+        let active_imm = state.get_side_immutable(&side_ref).get_active_immutable();
+        !opp_has_ngas
+            && active_imm.ability == Abilities::TERAFORMZERO
+            && !active_imm.once_per_battle_ability_used
+    };
+    if should_trigger {
+        state.get_side(&side_ref).get_active().once_per_battle_ability_used = true;
+        instructions
+            .instruction_list
+            .push(Instruction::ToggleOncePerBattleAbilityUsed(
+                ToggleOncePerBattleAbilityUsedInstruction { side_ref },
+            ));
+        let sides = [&side_ref, &other_side];
+        if state.weather.weather_type != Weather::NONE {
+            on_weather_end(state, sides, instructions);
+            instructions
+                .instruction_list
+                .push(Instruction::ChangeWeather(ChangeWeather {
+                    new_weather: Weather::NONE,
+                    new_weather_turns_remaining: -1,
+                    previous_weather: state.weather.weather_type,
+                    previous_weather_turns_remaining: state.weather.turns_remaining,
+                }));
+            state.weather.weather_type = Weather::NONE;
+            state.weather.turns_remaining = -1;
+        }
+        if state.terrain.terrain_type != Terrain::NONE {
+            on_terrain_end(state, sides, instructions);
+            instructions
+                .instruction_list
+                .push(Instruction::ChangeTerrain(ChangeTerrain {
+                    new_terrain: Terrain::NONE,
+                    new_terrain_turns_remaining: -1,
+                    previous_terrain: state.terrain.terrain_type,
+                    previous_terrain_turns_remaining: state.terrain.turns_remaining,
+                }));
+            state.terrain.terrain_type = Terrain::NONE;
+            state.terrain.turns_remaining = -1;
+        }
+    }
+}
+
 pub fn generate_instructions_for_bss_team_preview(
     state: &mut State,
     side_one_move: (PokemonIndex, PokemonIndex, PokemonIndex),
@@ -4256,24 +4352,10 @@ pub fn generate_instructions_from_move_pair(
         );
     }
     if s1_tera {
-        state.side_one.get_active().terastallized = true;
-        incoming_instructions
-            .instruction_list
-            .push(Instruction::ToggleTerastallized(
-                ToggleTerastallizedInstruction {
-                    side_ref: SideReference::SideOne,
-                },
-            ));
+        apply_terastallize(state, SideReference::SideOne, &mut incoming_instructions);
     }
     if s2_tera {
-        state.side_two.get_active().terastallized = true;
-        incoming_instructions
-            .instruction_list
-            .push(Instruction::ToggleTerastallized(
-                ToggleTerastallizedInstruction {
-                    side_ref: SideReference::SideTwo,
-                },
-            ));
+        apply_terastallize(state, SideReference::SideTwo, &mut incoming_instructions);
     }
 
     run_mega_evolutions(state, s1_mega, s2_mega, &mut incoming_instructions);
@@ -4409,17 +4491,7 @@ fn get_instructions_from_pursuit_hitting_switching_target(
         mega_evolve(state, pursuiting_side_ref, &mut incoming_instructions);
     }
     if pursuiting_side_tera {
-        state
-            .get_side(&pursuiting_side_ref)
-            .get_active()
-            .terastallized = true;
-        incoming_instructions
-            .instruction_list
-            .push(Instruction::ToggleTerastallized(
-                ToggleTerastallizedInstruction {
-                    side_ref: SideReference::SideOne,
-                },
-            ));
+        apply_terastallize(state, pursuiting_side_ref, &mut incoming_instructions);
     }
 
     // reverse instructions because mega/tera might've added some

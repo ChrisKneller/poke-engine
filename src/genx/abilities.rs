@@ -1,5 +1,5 @@
 #![allow(unused_variables)]
-use super::damage_calc::type_effectiveness_modifier;
+use super::damage_calc::{move_type_effectiveness_modifier, type_effectiveness_modifier};
 use super::generate_instructions::{add_remove_status_instructions, apply_boost_instruction};
 use super::items::{get_choice_move_disable_instructions, Items};
 use super::state::{PokemonVolatileStatus, Terrain, Weather};
@@ -2012,9 +2012,12 @@ pub fn ability_modify_attack_being_used(
             }
         }
         Abilities::NEUROFORCE => {
-            if type_effectiveness_modifier(
+            if move_type_effectiveness_modifier(
                 &attacker_choice.move_type,
+                attacking_pkmn,
                 &defending_side.get_active_immutable(),
+                defending_side,
+                attacker_choice,
             ) > 1.0
             {
                 attacker_choice.base_power *= 1.25;
@@ -2076,9 +2079,12 @@ pub fn ability_modify_attack_being_used(
             }
         }
         Abilities::TINTEDLENS => {
-            if type_effectiveness_modifier(
+            if move_type_effectiveness_modifier(
                 &attacker_choice.move_type,
+                attacking_pkmn,
                 &defending_side.get_active_immutable(),
+                defending_side,
+                attacker_choice,
             ) < 1.0
             {
                 attacker_choice.base_power *= 2.0;
