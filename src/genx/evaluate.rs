@@ -3,6 +3,7 @@ use super::items::Items;
 use super::state::PokemonVolatileStatus;
 use crate::choices::{Choices, MoveCategory};
 use crate::state::{Pokemon, PokemonStatus, PokemonType, Side, State};
+use std::sync::OnceLock;
 
 const POKEMON_ALIVE: f32 = 30.0;
 const POKEMON_HP: f32 = 100.0;
@@ -303,8 +304,20 @@ fn evaluate_active_boosts(side: &Side, opp_side: &Side, pokemon: &Pokemon) -> f3
     score
 }
 
-fn evaluate_wish(side: &Side) -> f32 {
-    if side.wish.0 <= 0 || side.wish.1 <= 0 {
+fn wish_eval_weight() -> f32 {
+    static W: OnceLock<f32> = OnceLock::new();
+    *W.get_or_init(|| {
+        std::env::var("POKE_ENGINE_WISH_EVAL")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 50.0))
+            .unwrap_or(WISH)
+    })
+}
+
+pub fn evaluate_wish_with_weight(side: &Side, wish_weight: f32) -> f32 {
+    if wish_weight <= 0.0 || side.wish.0 <= 0 || side.wish.1 <= 0 {
         return 0.0;
     }
 
@@ -322,10 +335,14 @@ fn evaluate_wish(side: &Side) -> f32 {
     }
 
     if best_heal_fraction > 0.0 {
-        WISH * (best_heal_fraction * 2.0).min(1.0)
+        wish_weight * (best_heal_fraction * 2.0).min(1.0)
     } else {
         0.0
     }
+}
+
+fn evaluate_wish(side: &Side) -> f32 {
+    evaluate_wish_with_weight(side, wish_eval_weight())
 }
 
 fn evaluate_side(side: &Side, opp_side: &Side) -> f32 {
@@ -388,4 +405,33 @@ fn evaluate_side(side: &Side, opp_side: &Side) -> f32 {
 pub fn evaluate(state: &State) -> f32 {
     evaluate_side(&state.side_one, &state.side_two)
         - evaluate_side(&state.side_two, &state.side_one)
+}
+
+#[cfg(test)]
+mod wish_weight_tests {
+    use super::*;
+
+    #[test]
+    fn wish_eval_scales_with_configured_weight() {
+        let mut side = Side::default();
+        side.wish = (1, 250);
+        // Active/teammate missing 40% HP (300/500 -> effective_heal = 200 -> 0.4 * 2 = 0.8)
+        side.get_active().maxhp = 500;
+        side.get_active().hp = 300;
+
+        for (w, expected) in [(0.0, 0.0), (5.0, 4.0), (15.0, 12.0), (25.0, 20.0)] {
+            let got = evaluate_wish_with_weight(&side, w);
+            assert!(
+                (got - expected).abs() < 1e-4,
+                "w={}: expected {}, got {}",
+                w,
+                expected,
+                got
+            );
+        }
+
+        // Full-HP team yields 0.0 regardless of weight
+        side.get_active().hp = 500;
+        assert_eq!(evaluate_wish_with_weight(&side, 25.0), 0.0);
+    }
 }
