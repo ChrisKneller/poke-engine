@@ -58,6 +58,7 @@ pub enum Instruction {
     ChangeType(ChangeType),
     ChangeAbility(ChangeAbilityInstruction),
     ChangeBaseAbility(ChangeAbilityInstruction),
+    ChangeMove(ChangeMoveInstruction),
     ChangeItem(ChangeItemInstruction),
     ChangeAttack(ChangeStatInstruction),
     ChangeDefense(ChangeStatInstruction),
@@ -191,6 +192,13 @@ impl fmt::Debug for Instruction {
                     f,
                     "ChangeBaseAbility {:?}: {:?}",
                     c.side_ref, c.ability_change
+                )
+            }
+            Instruction::ChangeMove(c) => {
+                write!(
+                    f,
+                    "ChangeMove {:?} {:?}: {}",
+                    c.side_ref, c.move_index, c.move_id_change
                 )
             }
             Instruction::ChangeItem(c) => {
@@ -598,6 +606,15 @@ pub struct ChangeAbilityInstruction {
     // Abilities enum is an i16
     // This is the amount the ability has changed by
     pub ability_change: i16,
+}
+
+#[derive(Debug, PartialEq, Clone)]
+pub struct ChangeMoveInstruction {
+    pub side_ref: SideReference,
+    pub move_index: PokemonMoveIndex,
+    // Choices enum is u16 (fits in i16 delta)
+    // This is the amount the move id has changed by
+    pub move_id_change: i16,
 }
 
 #[cfg(test)]

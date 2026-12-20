@@ -260,6 +260,7 @@ define_enum_with_from_str! {
         THROATCHOP,
         TRUANT,
         TORMENT,
+        TRANSFORM,
         TYPECHANGE,
         UNBURDEN,
         UPROAR,
@@ -1419,6 +1420,14 @@ impl State {
             let should_retain = match pkmn_volatile_status {
                 PokemonVolatileStatus::SUBSTITUTE => baton_passing || shed_tailing,
                 PokemonVolatileStatus::LEECHSEED => baton_passing,
+                PokemonVolatileStatus::TRANSFORM => {
+                    super::abilities::revert_transform_on_switch_out(
+                        side.get_active(),
+                        side_ref,
+                        instructions,
+                    );
+                    false
+                }
                 PokemonVolatileStatus::TYPECHANGE => {
                     let active = side.get_active();
                     if active.base_types != active.types {

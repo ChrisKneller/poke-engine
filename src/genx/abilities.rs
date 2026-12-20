@@ -10,15 +10,16 @@ use crate::choices::{
 use crate::define_enum_with_from_str;
 use crate::instruction::{
     ApplyVolatileStatusInstruction, BoostInstruction, ChangeAbilityInstruction,
-    ChangeItemInstruction, ChangeSideConditionInstruction, ChangeStatusInstruction, ChangeTerrain,
-    ChangeType, ChangeVolatileStatusDurationInstruction, ChangeWeather, DamageInstruction,
-    FormeChangeInstruction, HealInstruction, Instruction, StateInstructions,
-    ToggleOncePerBattleAbilityUsedInstruction,
+    ChangeItemInstruction, ChangeMoveInstruction, ChangeSideConditionInstruction,
+    ChangeStatInstruction, ChangeStatusInstruction, ChangeTerrain, ChangeType,
+    ChangeVolatileStatusDurationInstruction, ChangeWeather, DamageInstruction,
+    DecrementPPInstruction, FormeChangeInstruction, HealInstruction, Instruction,
+    RemoveVolatileStatusInstruction, StateInstructions, ToggleOncePerBattleAbilityUsedInstruction,
 };
 use crate::pokemon::PokemonName;
 use crate::state::{
-    Pokemon, PokemonBoostableStat, PokemonSideCondition, PokemonStatus, PokemonType, Side,
-    SideReference, State,
+    Pokemon, PokemonBoostableStat, PokemonMoveIndex, PokemonSideCondition, PokemonStatus,
+    PokemonType, Side, SideReference, State, TransformBackup,
 };
 use std::cmp;
 
@@ -1047,17 +1048,159 @@ pub fn ability_after_damage_hit(
     }
 }
 
+fn push_stat_change_instructions(
+    active_pkmn: &mut Pokemon,
+    side_ref: &SideReference,
+    target_stats: (i16, i16, i16, i16, i16),
+    instructions: &mut Vec<Instruction>,
+) {
+    let (atk, def, spa, spd, spe) = target_stats;
+    if atk != active_pkmn.attack {
+        instructions.push(Instruction::ChangeAttack(ChangeStatInstruction {
+            side_ref: *side_ref,
+            amount: atk - active_pkmn.attack,
+        }));
+        active_pkmn.attack = atk;
+    }
+    if def != active_pkmn.defense {
+        instructions.push(Instruction::ChangeDefense(ChangeStatInstruction {
+            side_ref: *side_ref,
+            amount: def - active_pkmn.defense,
+        }));
+        active_pkmn.defense = def;
+    }
+    if spa != active_pkmn.special_attack {
+        instructions.push(Instruction::ChangeSpecialAttack(ChangeStatInstruction {
+            side_ref: *side_ref,
+            amount: spa - active_pkmn.special_attack,
+        }));
+        active_pkmn.special_attack = spa;
+    }
+    if spd != active_pkmn.special_defense {
+        instructions.push(Instruction::ChangeSpecialDefense(ChangeStatInstruction {
+            side_ref: *side_ref,
+            amount: spd - active_pkmn.special_defense,
+        }));
+        active_pkmn.special_defense = spd;
+    }
+    if spe != active_pkmn.speed {
+        instructions.push(Instruction::ChangeSpeed(ChangeStatInstruction {
+            side_ref: *side_ref,
+            amount: spe - active_pkmn.speed,
+        }));
+        active_pkmn.speed = spe;
+    }
+}
+
+fn push_move_change_instructions(
+    active_pkmn: &mut Pokemon,
+    side_ref: &SideReference,
+    target_moves: [(Choices, i8); 4],
+    instructions: &mut Vec<Instruction>,
+) {
+    let indices = [
+        PokemonMoveIndex::M0,
+        PokemonMoveIndex::M1,
+        PokemonMoveIndex::M2,
+        PokemonMoveIndex::M3,
+    ];
+    for (move_index, (new_id, new_pp)) in indices
+        .iter()
+        .copied()
+        .zip(target_moves.iter().copied())
+    {
+        let old_id = active_pkmn.moves[&move_index].id;
+        let old_pp = active_pkmn.moves[&move_index].pp;
+        if old_id != new_id {
+            instructions.push(Instruction::ChangeMove(ChangeMoveInstruction {
+                side_ref: *side_ref,
+                move_index,
+                move_id_change: new_id as i16 - old_id as i16,
+            }));
+            active_pkmn.replace_move(move_index, new_id);
+        }
+        if old_pp != new_pp {
+            instructions.push(Instruction::DecrementPP(DecrementPPInstruction {
+                side_ref: *side_ref,
+                move_index,
+                amount: old_pp - new_pp,
+            }));
+            active_pkmn.moves[&move_index].pp = new_pp;
+        }
+    }
+}
+
+pub fn revert_transform_on_switch_out(
+    active_pkmn: &mut Pokemon,
+    side_ref: &SideReference,
+    instructions: &mut Vec<Instruction>,
+) {
+    let (target_types, target_stats, target_moves) = match active_pkmn.transform_backup.as_deref() {
+        Some(backup) => (
+            backup.types,
+            (
+                backup.attack,
+                backup.defense,
+                backup.special_attack,
+                backup.special_defense,
+                backup.speed,
+            ),
+            backup.moves,
+        ),
+        None => {
+            let stats = active_pkmn.calculate_stats_from_base_stats();
+            (
+                active_pkmn.base_types,
+                (stats.1, stats.2, stats.3, stats.4, stats.5),
+                [
+                    (Choices::TRANSFORM, 16),
+                    (Choices::NONE, 0),
+                    (Choices::NONE, 0),
+                    (Choices::NONE, 0),
+                ],
+            )
+        }
+    };
+
+    if active_pkmn.types != target_types {
+        instructions.push(Instruction::ChangeType(ChangeType {
+            side_ref: *side_ref,
+            new_types: target_types,
+            old_types: active_pkmn.types,
+        }));
+        active_pkmn.types = target_types;
+    }
+    push_stat_change_instructions(active_pkmn, side_ref, target_stats, instructions);
+    push_move_change_instructions(active_pkmn, side_ref, target_moves, instructions);
+}
+
 pub fn ability_on_switch_out(
     state: &mut State,
     side_ref: &SideReference,
     instructions: &mut StateInstructions,
 ) {
     let (attacking_side, defending_side) = state.get_both_sides(side_ref);
-    let active_pkmn = attacking_side.get_active();
-    if defending_side.get_active_immutable().ability == Abilities::NEUTRALIZINGGAS {
-        return;
+    if attacking_side
+        .volatile_statuses
+        .contains(&PokemonVolatileStatus::TRANSFORM)
+    {
+        let active_pkmn = attacking_side.get_active();
+        revert_transform_on_switch_out(active_pkmn, side_ref, &mut instructions.instruction_list);
+        attacking_side
+            .volatile_statuses
+            .remove(&PokemonVolatileStatus::TRANSFORM);
+        instructions
+            .instruction_list
+            .push(Instruction::RemoveVolatileStatus(
+                RemoveVolatileStatusInstruction {
+                    side_ref: *side_ref,
+                    volatile_status: PokemonVolatileStatus::TRANSFORM,
+                },
+            ));
     }
-    match active_pkmn.ability {
+    let active_pkmn = attacking_side.get_active();
+    if defending_side.get_active_immutable().ability != Abilities::NEUTRALIZINGGAS {
+        match active_pkmn.ability {
         Abilities::GULPMISSILE if active_pkmn.base_ability == Abilities::GULPMISSILE => {
             if active_pkmn.id != PokemonName::CRAMORANT {
                 instructions.instruction_list.push(Instruction::FormeChange(
@@ -1162,6 +1305,7 @@ pub fn ability_on_switch_out(
             }
         }
         _ => {}
+        }
     }
 
     // revert ability on switch-out to base_ability if they are not the same
@@ -1403,11 +1547,201 @@ pub fn ability_on_switch_in(
     instructions: &mut StateInstructions,
 ) {
     let (attacking_side, defending_side) = state.get_both_sides(side_ref);
-    let active_pkmn = attacking_side.get_active();
     let defending_pkmn = defending_side.get_active_immutable();
     if defending_pkmn.ability == Abilities::NEUTRALIZINGGAS {
         return;
     }
+
+    // imposter transforms on switch-in before activating any copied switch-in ability
+    if attacking_side.get_active_immutable().ability == Abilities::IMPOSTER {
+        if defending_pkmn.hp == 0
+            || defending_side
+                .volatile_statuses
+                .contains(&PokemonVolatileStatus::SUBSTITUTE)
+            || defending_side
+                .volatile_statuses
+                .contains(&PokemonVolatileStatus::TRANSFORM)
+            || attacking_side
+                .volatile_statuses
+                .contains(&PokemonVolatileStatus::TRANSFORM)
+        {
+            return;
+        }
+
+        let target_types = defending_pkmn.types;
+        let target_ability = defending_pkmn.ability;
+        let target_stats = (
+            defending_pkmn.attack,
+            defending_pkmn.defense,
+            defending_pkmn.special_attack,
+            defending_pkmn.special_defense,
+            defending_pkmn.speed,
+        );
+        let target_moves = [
+            (
+                defending_pkmn.moves.m0.id,
+                if defending_pkmn.moves.m0.id == Choices::NONE {
+                    0
+                } else {
+                    5
+                },
+            ),
+            (
+                defending_pkmn.moves.m1.id,
+                if defending_pkmn.moves.m1.id == Choices::NONE {
+                    0
+                } else {
+                    5
+                },
+            ),
+            (
+                defending_pkmn.moves.m2.id,
+                if defending_pkmn.moves.m2.id == Choices::NONE {
+                    0
+                } else {
+                    5
+                },
+            ),
+            (
+                defending_pkmn.moves.m3.id,
+                if defending_pkmn.moves.m3.id == Choices::NONE {
+                    0
+                } else {
+                    5
+                },
+            ),
+        ];
+        let boost_deltas = [
+            (
+                PokemonBoostableStat::Attack,
+                defending_side.attack_boost - attacking_side.attack_boost,
+            ),
+            (
+                PokemonBoostableStat::Defense,
+                defending_side.defense_boost - attacking_side.defense_boost,
+            ),
+            (
+                PokemonBoostableStat::SpecialAttack,
+                defending_side.special_attack_boost - attacking_side.special_attack_boost,
+            ),
+            (
+                PokemonBoostableStat::SpecialDefense,
+                defending_side.special_defense_boost - attacking_side.special_defense_boost,
+            ),
+            (
+                PokemonBoostableStat::Speed,
+                defending_side.speed_boost - attacking_side.speed_boost,
+            ),
+            (
+                PokemonBoostableStat::Accuracy,
+                defending_side.accuracy_boost - attacking_side.accuracy_boost,
+            ),
+            (
+                PokemonBoostableStat::Evasion,
+                defending_side.evasion_boost - attacking_side.evasion_boost,
+            ),
+        ];
+
+        // Snapshot Ditto's original non-HP stats, types, and moves for switch-out reversion
+        {
+            let active_pkmn = attacking_side.get_active();
+            active_pkmn.transform_backup = Some(Box::new(TransformBackup {
+                types: active_pkmn.types,
+                attack: active_pkmn.attack,
+                defense: active_pkmn.defense,
+                special_attack: active_pkmn.special_attack,
+                special_defense: active_pkmn.special_defense,
+                speed: active_pkmn.speed,
+                moves: [
+                    (active_pkmn.moves.m0.id, active_pkmn.moves.m0.pp),
+                    (active_pkmn.moves.m1.id, active_pkmn.moves.m1.pp),
+                    (active_pkmn.moves.m2.id, active_pkmn.moves.m2.pp),
+                    (active_pkmn.moves.m3.id, active_pkmn.moves.m3.pp),
+                ],
+            }));
+
+            push_stat_change_instructions(
+                active_pkmn,
+                side_ref,
+                target_stats,
+                &mut instructions.instruction_list,
+            );
+
+            if active_pkmn.types != target_types {
+                instructions
+                    .instruction_list
+                    .push(Instruction::ChangeType(ChangeType {
+                        side_ref: *side_ref,
+                        new_types: target_types,
+                        old_types: active_pkmn.types,
+                    }));
+                active_pkmn.types = target_types;
+            }
+
+            if active_pkmn.ability != target_ability {
+                instructions
+                    .instruction_list
+                    .push(Instruction::ChangeAbility(ChangeAbilityInstruction {
+                        side_ref: *side_ref,
+                        ability_change: target_ability as i16 - active_pkmn.ability as i16,
+                    }));
+                active_pkmn.ability = target_ability;
+            }
+
+            push_move_change_instructions(
+                active_pkmn,
+                side_ref,
+                target_moves,
+                &mut instructions.instruction_list,
+            );
+        }
+
+        for (stat, delta) in boost_deltas {
+            if delta != 0 {
+                match stat {
+                    PokemonBoostableStat::Attack => attacking_side.attack_boost += delta,
+                    PokemonBoostableStat::Defense => attacking_side.defense_boost += delta,
+                    PokemonBoostableStat::SpecialAttack => {
+                        attacking_side.special_attack_boost += delta
+                    }
+                    PokemonBoostableStat::SpecialDefense => {
+                        attacking_side.special_defense_boost += delta
+                    }
+                    PokemonBoostableStat::Speed => attacking_side.speed_boost += delta,
+                    PokemonBoostableStat::Accuracy => attacking_side.accuracy_boost += delta,
+                    PokemonBoostableStat::Evasion => attacking_side.evasion_boost += delta,
+                }
+                instructions
+                    .instruction_list
+                    .push(Instruction::Boost(BoostInstruction {
+                        side_ref: *side_ref,
+                        stat,
+                        amount: delta,
+                    }));
+            }
+        }
+
+        instructions
+            .instruction_list
+            .push(Instruction::ApplyVolatileStatus(
+                ApplyVolatileStatusInstruction {
+                    side_ref: *side_ref,
+                    volatile_status: PokemonVolatileStatus::TRANSFORM,
+                },
+            ));
+        attacking_side
+            .volatile_statuses
+            .insert(PokemonVolatileStatus::TRANSFORM);
+
+        if matches!(
+            target_ability,
+            Abilities::IMPOSTER | Abilities::TRACE | Abilities::ILLUSION
+        ) {
+            return;
+        }
+    }
+
+    let active_pkmn = attacking_side.get_active();
 
     // trace copying an ability needs to happen before the ability check to activate on switch-in
     // e.g. tracing intimidate will activate intimidate

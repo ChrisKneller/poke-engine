@@ -849,6 +849,17 @@ impl VolatileStatusDurations {
 }
 
 #[derive(Debug, Clone)]
+pub struct TransformBackup {
+    pub types: (PokemonType, PokemonType),
+    pub attack: i16,
+    pub defense: i16,
+    pub special_attack: i16,
+    pub special_defense: i16,
+    pub speed: i16,
+    pub moves: [(Choices, i8); 4],
+}
+
+#[derive(Debug, Clone)]
 pub struct Pokemon {
     pub id: PokemonName,
     pub level: i8,
@@ -874,6 +885,7 @@ pub struct Pokemon {
     pub terastallized: bool,
     pub tera_type: PokemonType,
     pub once_per_battle_ability_used: bool,
+    pub transform_backup: Option<Box<TransformBackup>>,
     pub moves: PokemonMoves,
 }
 
@@ -904,6 +916,7 @@ impl Default for Pokemon {
             terastallized: false,
             tera_type: PokemonType::NORMAL,
             once_per_battle_ability_used: false,
+            transform_backup: None,
             moves: PokemonMoves {
                 m0: Default::default(),
                 m1: Default::default(),
@@ -1051,6 +1064,7 @@ impl Pokemon {
             terastallized: split[27].parse::<bool>().unwrap(),
             tera_type: PokemonType::from_str(split[28]).unwrap(),
             once_per_battle_ability_used: false,
+            transform_backup: None,
         }
     }
 }
@@ -1856,6 +1870,12 @@ impl State {
                 active.base_ability =
                     Abilities::from(active.base_ability as i16 + instruction.ability_change);
             }
+            Instruction::ChangeMove(instruction) => {
+                let active = self.get_side(&instruction.side_ref).get_active();
+                let current_id = active.moves[&instruction.move_index].id as i16;
+                let new_id = Choices::from((current_id + instruction.move_id_change) as u16);
+                active.replace_move(instruction.move_index, new_id);
+            }
             Instruction::Heal(instruction) => {
                 self.heal(&instruction.side_ref, instruction.heal_amount)
             }
@@ -2063,6 +2083,12 @@ impl State {
                 let active = self.get_side(&instruction.side_ref).get_active();
                 active.base_ability =
                     Abilities::from(active.base_ability as i16 - instruction.ability_change);
+            }
+            Instruction::ChangeMove(instruction) => {
+                let active = self.get_side(&instruction.side_ref).get_active();
+                let current_id = active.moves[&instruction.move_index].id as i16;
+                let old_id = Choices::from((current_id - instruction.move_id_change) as u16);
+                active.replace_move(instruction.move_index, old_id);
             }
             Instruction::EnableMove(instruction) => {
                 self.disable_move(&instruction.side_ref, &instruction.move_index)
