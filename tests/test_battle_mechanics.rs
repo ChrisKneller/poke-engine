@@ -30,6 +30,9 @@ use poke_engine::state::{
     PokemonSideCondition, PokemonStatus, PokemonType, SideReference, State, StateWeather,
 };
 
+#[cfg(any(feature = "gen9", feature = "champions"))]
+use poke_engine::instruction::ToggleOncePerBattleAbilityUsedInstruction;
+
 #[cfg(feature = "terastallization")]
 use poke_engine::instruction::ToggleTerastallizedInstruction;
 
@@ -17794,6 +17797,28 @@ fn test_dauntlessshield() {
         &MoveChoice::Move(PokemonMoveIndex::M0),
     );
 
+    #[cfg(any(feature = "gen9", feature = "champions"))]
+    let expected_instructions = vec![StateInstructions {
+        percentage: 100.0,
+        instruction_list: vec![
+            Instruction::Switch(SwitchInstruction {
+                side_ref: SideReference::SideOne,
+                previous_index: PokemonIndex::P0,
+                next_index: PokemonIndex::P1,
+            }),
+            Instruction::Boost(BoostInstruction {
+                side_ref: SideReference::SideOne,
+                stat: PokemonBoostableStat::Defense,
+                amount: 1,
+            }),
+            Instruction::ToggleOncePerBattleAbilityUsed(
+                ToggleOncePerBattleAbilityUsedInstruction {
+                    side_ref: SideReference::SideOne,
+                },
+            ),
+        ],
+    }];
+    #[cfg(not(any(feature = "gen9", feature = "champions")))]
     let expected_instructions = vec![StateInstructions {
         percentage: 100.0,
         instruction_list: vec![
@@ -17823,6 +17848,28 @@ fn test_intrepidsword() {
         &MoveChoice::Move(PokemonMoveIndex::M0),
     );
 
+    #[cfg(any(feature = "gen9", feature = "champions"))]
+    let expected_instructions = vec![StateInstructions {
+        percentage: 100.0,
+        instruction_list: vec![
+            Instruction::Switch(SwitchInstruction {
+                side_ref: SideReference::SideOne,
+                previous_index: PokemonIndex::P0,
+                next_index: PokemonIndex::P1,
+            }),
+            Instruction::Boost(BoostInstruction {
+                side_ref: SideReference::SideOne,
+                stat: PokemonBoostableStat::Attack,
+                amount: 1,
+            }),
+            Instruction::ToggleOncePerBattleAbilityUsed(
+                ToggleOncePerBattleAbilityUsedInstruction {
+                    side_ref: SideReference::SideOne,
+                },
+            ),
+        ],
+    }];
+    #[cfg(not(any(feature = "gen9", feature = "champions")))]
     let expected_instructions = vec![StateInstructions {
         percentage: 100.0,
         instruction_list: vec![

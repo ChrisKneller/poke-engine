@@ -873,6 +873,7 @@ pub struct Pokemon {
     pub mega_evolved: bool,
     pub terastallized: bool,
     pub tera_type: PokemonType,
+    pub once_per_battle_ability_used: bool,
     pub moves: PokemonMoves,
 }
 
@@ -902,6 +903,7 @@ impl Default for Pokemon {
             mega_evolved: false,
             terastallized: false,
             tera_type: PokemonType::NORMAL,
+            once_per_battle_ability_used: false,
             moves: PokemonMoves {
                 m0: Default::default(),
                 m1: Default::default(),
@@ -1048,6 +1050,7 @@ impl Pokemon {
             mega_evolved: split[26].parse::<bool>().unwrap(),
             terastallized: split[27].parse::<bool>().unwrap(),
             tera_type: PokemonType::from_str(split[28]).unwrap(),
+            once_per_battle_ability_used: false,
         }
     }
 }
@@ -1969,6 +1972,10 @@ impl State {
                 let side = self.get_side(&instruction.side_ref);
                 side.damage_dealt.hit_substitute = !side.damage_dealt.hit_substitute;
             }
+            Instruction::ToggleOncePerBattleAbilityUsed(instruction) => {
+                let active = self.get_side(&instruction.side_ref).get_active();
+                active.once_per_battle_ability_used = !active.once_per_battle_ability_used;
+            }
             Instruction::DecrementPP(instruction) => self.decrement_pp(
                 &instruction.side_ref,
                 &instruction.move_index,
@@ -2170,6 +2177,10 @@ impl State {
             Instruction::ToggleDamageDealtHitSubstitute(instruction) => {
                 let side = self.get_side(&instruction.side_ref);
                 side.damage_dealt.hit_substitute = !side.damage_dealt.hit_substitute;
+            }
+            Instruction::ToggleOncePerBattleAbilityUsed(instruction) => {
+                let active = self.get_side(&instruction.side_ref).get_active();
+                active.once_per_battle_ability_used = !active.once_per_battle_ability_used;
             }
             Instruction::DecrementPP(instruction) => self.increment_pp(
                 &instruction.side_ref,

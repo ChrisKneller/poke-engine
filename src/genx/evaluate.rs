@@ -1,23 +1,26 @@
 use super::abilities::Abilities;
 use super::items::Items;
 use super::state::PokemonVolatileStatus;
-use crate::choices::MoveCategory;
-use crate::state::{Pokemon, PokemonStatus, Side, State};
+use crate::choices::{Choices, MoveCategory};
+use crate::state::{Pokemon, PokemonStatus, PokemonType, Side, State};
 
 const POKEMON_ALIVE: f32 = 30.0;
 const POKEMON_HP: f32 = 100.0;
-const USED_TERA: f32 = -75.0;
+const USED_TERA: f32 = -35.0;
 
 const POKEMON_ATTACK_BOOST: f32 = 30.0;
-const POKEMON_DEFENSE_BOOST: f32 = 15.0;
+const POKEMON_DEFENSE_BOOST: f32 = 22.0;
 const POKEMON_SPECIAL_ATTACK_BOOST: f32 = 30.0;
-const POKEMON_SPECIAL_DEFENSE_BOOST: f32 = 15.0;
+const POKEMON_SPECIAL_DEFENSE_BOOST: f32 = 22.0;
 const POKEMON_SPEED_BOOST: f32 = 30.0;
 
-const POKEMON_BOOST_MULTIPLIER_6: f32 = 3.3;
-const POKEMON_BOOST_MULTIPLIER_5: f32 = 3.15;
-const POKEMON_BOOST_MULTIPLIER_4: f32 = 3.0;
-const POKEMON_BOOST_MULTIPLIER_3: f32 = 2.5;
+// Positive multipliers keep meaningful marginal weight through +6 so MCTS does not
+// treat high-stage setup (+3..+6) as nearly free. Negative multipliers stay gentler
+// at -3..-6 because stat drops are cleared on switch-out.
+const POKEMON_BOOST_MULTIPLIER_6: f32 = 4.6;
+const POKEMON_BOOST_MULTIPLIER_5: f32 = 4.1;
+const POKEMON_BOOST_MULTIPLIER_4: f32 = 3.5;
+const POKEMON_BOOST_MULTIPLIER_3: f32 = 2.8;
 const POKEMON_BOOST_MULTIPLIER_2: f32 = 2.0;
 const POKEMON_BOOST_MULTIPLIER_1: f32 = 1.0;
 const POKEMON_BOOST_MULTIPLIER_0: f32 = 0.0;
@@ -28,6 +31,11 @@ const POKEMON_BOOST_MULTIPLIER_NEG_4: f32 = -3.0;
 const POKEMON_BOOST_MULTIPLIER_NEG_5: f32 = -3.15;
 const POKEMON_BOOST_MULTIPLIER_NEG_6: f32 = -3.3;
 
+// Synergy bonuses for stacked defensive / multi-stat win-condition setup
+const DUAL_DEFENSE_SYNERGY_PER_STAGE: f32 = 12.0;
+const BULKY_OFFENSE_SYNERGY_PER_STAGE: f32 = 8.0;
+const RECOVERY_DEFENSE_SYNERGY_PER_STAGE: f32 = 6.0;
+
 const POKEMON_FROZEN: f32 = -40.0;
 const POKEMON_ASLEEP: f32 = -25.0;
 const POKEMON_PARALYZED: f32 = -25.0;
@@ -36,6 +44,8 @@ const POKEMON_POISONED: f32 = -10.0;
 const POKEMON_BURNED: f32 = -25.0;
 
 const LEECH_SEED: f32 = -30.0;
+const SALT_CURE: f32 = -25.0;
+const SALT_CURE_WATER_STEEL: f32 = -40.0;
 const SUBSTITUTE: f32 = 75.0;
 const CONFUSION: f32 = -20.0;
 
@@ -45,6 +55,7 @@ const AURORA_VEIL: f32 = 40.0;
 const SAFE_GUARD: f32 = 5.0;
 const TAILWIND: f32 = 7.0;
 const HEALING_WISH: f32 = 30.0;
+const WISH: f32 = 25.0;
 
 const STEALTH_ROCK: f32 = -10.0;
 const SPIKES: f32 = -7.0;
@@ -156,114 +167,158 @@ fn evaluate_pokemon(pokemon: &Pokemon) -> f32 {
     score
 }
 
-pub fn evaluate(state: &State) -> f32 {
+fn has_recovery_move(pokemon: &Pokemon) -> bool {
+    for mv in pokemon.moves.into_iter() {
+        if mv.disabled || mv.pp <= 0 {
+            continue;
+        }
+        if matches!(
+            mv.id,
+            Choices::RECOVER
+                | Choices::MOONLIGHT
+                | Choices::SOFTBOILED
+                | Choices::SLACKOFF
+                | Choices::ROOST
+                | Choices::SYNTHESIS
+                | Choices::MORNINGSUN
+                | Choices::SHOREUP
+                | Choices::MILKDRINK
+                | Choices::HEALORDER
+                | Choices::REST
+                | Choices::STRENGTHSAP
+                | Choices::WISH
+                | Choices::JUNGLEHEALING
+                | Choices::LIFEDEW
+                | Choices::LUNARBLESSING
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn evaluate_salt_cure(pokemon: &Pokemon) -> f32 {
+    if pokemon.has_type(&PokemonType::WATER) || pokemon.has_type(&PokemonType::STEEL) {
+        SALT_CURE_WATER_STEEL
+    } else {
+        SALT_CURE
+    }
+}
+
+fn evaluate_active_boosts(side: &Side, pokemon: &Pokemon) -> f32 {
+    let mut score = 0.0;
+    score += get_boost_multiplier(side.attack_boost) * POKEMON_ATTACK_BOOST;
+    score += get_boost_multiplier(side.defense_boost) * POKEMON_DEFENSE_BOOST;
+    score += get_boost_multiplier(side.special_attack_boost) * POKEMON_SPECIAL_ATTACK_BOOST;
+    score += get_boost_multiplier(side.special_defense_boost) * POKEMON_SPECIAL_DEFENSE_BOOST;
+    score += get_boost_multiplier(side.speed_boost) * POKEMON_SPEED_BOOST;
+
+    let def_stage = side.defense_boost.max(0) as f32;
+    let spd_stage = side.special_defense_boost.max(0) as f32;
+    let total_def_stages = def_stage + spd_stage;
+
+    if total_def_stages > 0.0 {
+        let dual_def_stages = def_stage.min(spd_stage);
+        if dual_def_stages > 0.0 {
+            score += dual_def_stages * DUAL_DEFENSE_SYNERGY_PER_STAGE;
+        }
+
+        let off_stage = side.attack_boost.max(side.special_attack_boost).max(0) as f32;
+        let bulky_off_stages = def_stage.max(spd_stage).min(off_stage);
+        if bulky_off_stages > 0.0 {
+            score += bulky_off_stages * BULKY_OFFENSE_SYNERGY_PER_STAGE;
+        }
+
+        if total_def_stages >= 2.0 && has_recovery_move(pokemon) {
+            score += (total_def_stages - 1.0) * RECOVERY_DEFENSE_SYNERGY_PER_STAGE;
+        }
+    }
+
+    score
+}
+
+fn evaluate_wish(side: &Side) -> f32 {
+    if side.wish.0 <= 0 || side.wish.1 <= 0 {
+        return 0.0;
+    }
+
+    let wish_amount = side.wish.1 as f32;
+    let mut best_heal_fraction: f32 = 0.0;
+    for pkmn in side.pokemon.into_iter() {
+        if pkmn.hp > 0 && pkmn.hp < pkmn.maxhp && pkmn.maxhp > 0 {
+            let missing = (pkmn.maxhp - pkmn.hp) as f32;
+            let effective_heal = wish_amount.min(missing);
+            let heal_fraction = effective_heal / pkmn.maxhp as f32;
+            if heal_fraction > best_heal_fraction {
+                best_heal_fraction = heal_fraction;
+            }
+        }
+    }
+
+    if best_heal_fraction > 0.0 {
+        WISH * (best_heal_fraction * 2.0).min(1.0)
+    } else {
+        0.0
+    }
+}
+
+fn evaluate_side(side: &Side) -> f32 {
     let mut score = 0.0;
 
-    let mut iter = state.side_one.pokemon.into_iter();
-    let mut s1_used_tera = false;
+    let mut iter = side.pokemon.into_iter();
+    let mut used_tera = false;
     while let Some(pkmn) = iter.next() {
         if pkmn.hp > 0 {
             score += evaluate_pokemon(pkmn);
-            score += evaluate_hazards(pkmn, &state.side_one);
-            if iter.pokemon_index == state.side_one.active_index {
-                if state
-                    .side_one
+            score += evaluate_hazards(pkmn, side);
+            if iter.pokemon_index == side.active_index {
+                if side
                     .volatile_statuses
                     .contains(&PokemonVolatileStatus::LEECHSEED)
                 {
                     score += LEECH_SEED;
                 }
-                if state
-                    .side_one
+                if side
+                    .volatile_statuses
+                    .contains(&PokemonVolatileStatus::SALTCURE)
+                {
+                    score += evaluate_salt_cure(pkmn);
+                }
+                if side
                     .volatile_statuses
                     .contains(&PokemonVolatileStatus::SUBSTITUTE)
                 {
                     score += SUBSTITUTE;
                 }
-                if state
-                    .side_one
+                if side
                     .volatile_statuses
                     .contains(&PokemonVolatileStatus::CONFUSION)
                 {
                     score += CONFUSION;
                 }
 
-                score += get_boost_multiplier(state.side_one.attack_boost) * POKEMON_ATTACK_BOOST;
-                score += get_boost_multiplier(state.side_one.defense_boost) * POKEMON_DEFENSE_BOOST;
-                score += get_boost_multiplier(state.side_one.special_attack_boost)
-                    * POKEMON_SPECIAL_ATTACK_BOOST;
-                score += get_boost_multiplier(state.side_one.special_defense_boost)
-                    * POKEMON_SPECIAL_DEFENSE_BOOST;
-                score += get_boost_multiplier(state.side_one.speed_boost) * POKEMON_SPEED_BOOST;
+                score += evaluate_active_boosts(side, pkmn);
             }
         }
         if pkmn.terastallized {
-            s1_used_tera = true;
+            used_tera = true;
         }
     }
-    if s1_used_tera {
+    if used_tera {
         score += USED_TERA;
     }
-    let mut iter = state.side_two.pokemon.into_iter();
-    let mut s2_used_tera = false;
-    while let Some(pkmn) = iter.next() {
-        if pkmn.hp > 0 {
-            score -= evaluate_pokemon(pkmn);
-            score -= evaluate_hazards(pkmn, &state.side_two);
 
-            if iter.pokemon_index == state.side_two.active_index {
-                if state
-                    .side_two
-                    .volatile_statuses
-                    .contains(&PokemonVolatileStatus::LEECHSEED)
-                {
-                    score -= LEECH_SEED;
-                }
-                if state
-                    .side_two
-                    .volatile_statuses
-                    .contains(&PokemonVolatileStatus::SUBSTITUTE)
-                {
-                    score -= SUBSTITUTE;
-                }
-                if state
-                    .side_two
-                    .volatile_statuses
-                    .contains(&PokemonVolatileStatus::CONFUSION)
-                {
-                    score -= CONFUSION;
-                }
-
-                score -= get_boost_multiplier(state.side_two.attack_boost) * POKEMON_ATTACK_BOOST;
-                score -= get_boost_multiplier(state.side_two.defense_boost) * POKEMON_DEFENSE_BOOST;
-                score -= get_boost_multiplier(state.side_two.special_attack_boost)
-                    * POKEMON_SPECIAL_ATTACK_BOOST;
-                score -= get_boost_multiplier(state.side_two.special_defense_boost)
-                    * POKEMON_SPECIAL_DEFENSE_BOOST;
-                score -= get_boost_multiplier(state.side_two.speed_boost) * POKEMON_SPEED_BOOST;
-            }
-        }
-        if pkmn.terastallized {
-            s2_used_tera = true;
-        }
-    }
-    if s2_used_tera {
-        score -= USED_TERA;
-    }
-
-    score += state.side_one.side_conditions.reflect as f32 * REFLECT;
-    score += state.side_one.side_conditions.light_screen as f32 * LIGHT_SCREEN;
-    score += state.side_one.side_conditions.aurora_veil as f32 * AURORA_VEIL;
-    score += state.side_one.side_conditions.safeguard as f32 * SAFE_GUARD;
-    score += state.side_one.side_conditions.tailwind as f32 * TAILWIND;
-    score += state.side_one.side_conditions.healing_wish as f32 * HEALING_WISH;
-
-    score -= state.side_two.side_conditions.reflect as f32 * REFLECT;
-    score -= state.side_two.side_conditions.light_screen as f32 * LIGHT_SCREEN;
-    score -= state.side_two.side_conditions.aurora_veil as f32 * AURORA_VEIL;
-    score -= state.side_two.side_conditions.safeguard as f32 * SAFE_GUARD;
-    score -= state.side_two.side_conditions.tailwind as f32 * TAILWIND;
-    score -= state.side_two.side_conditions.healing_wish as f32 * HEALING_WISH;
+    score += side.side_conditions.reflect as f32 * REFLECT;
+    score += side.side_conditions.light_screen as f32 * LIGHT_SCREEN;
+    score += side.side_conditions.aurora_veil as f32 * AURORA_VEIL;
+    score += side.side_conditions.safeguard as f32 * SAFE_GUARD;
+    score += side.side_conditions.tailwind as f32 * TAILWIND;
+    score += side.side_conditions.healing_wish as f32 * HEALING_WISH;
+    score += evaluate_wish(side);
 
     score
+}
+
+pub fn evaluate(state: &State) -> f32 {
+    evaluate_side(&state.side_one) - evaluate_side(&state.side_two)
 }

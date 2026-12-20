@@ -13,6 +13,7 @@ use crate::instruction::{
     ChangeItemInstruction, ChangeSideConditionInstruction, ChangeStatusInstruction, ChangeTerrain,
     ChangeType, ChangeVolatileStatusDurationInstruction, ChangeWeather, DamageInstruction,
     FormeChangeInstruction, HealInstruction, Instruction, StateInstructions,
+    ToggleOncePerBattleAbilityUsedInstruction,
 };
 use crate::pokemon::PokemonName;
 use crate::state::{
@@ -1272,8 +1273,7 @@ pub fn ability_end_of_turn(
             if state.weather_is_active(&Weather::HARSHSUN) || state.weather_is_active(&Weather::SUN)
             {
                 let active_pkmn = state.get_side(side_ref).get_active();
-                let damage_dealt =
-                    cmp::min(active_pkmn.maxhp / 8, active_pkmn.maxhp - active_pkmn.hp);
+                let damage_dealt = cmp::min(active_pkmn.maxhp / 8, active_pkmn.hp);
                 if damage_dealt > 0 {
                     instructions
                         .instruction_list
@@ -1503,15 +1503,43 @@ pub fn ability_on_switch_in(
             );
         }
         Abilities::INTREPIDSWORD => {
-            // no need to check for boost at +6 because we are switching in
-            attacking_side.attack_boost += 1;
-            instructions
-                .instruction_list
-                .push(Instruction::Boost(BoostInstruction {
-                    side_ref: *side_ref,
-                    stat: PokemonBoostableStat::Attack,
-                    amount: 1,
-                }));
+            #[cfg(any(feature = "gen9", feature = "champions"))]
+            {
+                if !attacking_side
+                    .get_active_immutable()
+                    .once_per_battle_ability_used
+                {
+                    if apply_boost_instruction(
+                        attacking_side,
+                        &PokemonBoostableStat::Attack,
+                        &1,
+                        side_ref,
+                        side_ref,
+                        instructions,
+                    ) {
+                        attacking_side.get_active().once_per_battle_ability_used = true;
+                        instructions.instruction_list.push(
+                            Instruction::ToggleOncePerBattleAbilityUsed(
+                                ToggleOncePerBattleAbilityUsedInstruction {
+                                    side_ref: *side_ref,
+                                },
+                            ),
+                        );
+                    }
+                }
+            }
+            #[cfg(not(any(feature = "gen9", feature = "champions")))]
+            {
+                // no need to check for boost at +6 because we are switching in
+                attacking_side.attack_boost += 1;
+                instructions
+                    .instruction_list
+                    .push(Instruction::Boost(BoostInstruction {
+                        side_ref: *side_ref,
+                        stat: PokemonBoostableStat::Attack,
+                        amount: 1,
+                    }));
+            }
         }
         Abilities::SLOWSTART => {
             instructions
@@ -1654,15 +1682,43 @@ pub fn ability_on_switch_in(
             }
         }
         Abilities::DAUNTLESSSHIELD => {
-            // no need to check for boost at +6 because we are switching in
-            attacking_side.defense_boost += 1;
-            instructions
-                .instruction_list
-                .push(Instruction::Boost(BoostInstruction {
-                    side_ref: *side_ref,
-                    stat: PokemonBoostableStat::Defense,
-                    amount: 1,
-                }));
+            #[cfg(any(feature = "gen9", feature = "champions"))]
+            {
+                if !attacking_side
+                    .get_active_immutable()
+                    .once_per_battle_ability_used
+                {
+                    if apply_boost_instruction(
+                        attacking_side,
+                        &PokemonBoostableStat::Defense,
+                        &1,
+                        side_ref,
+                        side_ref,
+                        instructions,
+                    ) {
+                        attacking_side.get_active().once_per_battle_ability_used = true;
+                        instructions.instruction_list.push(
+                            Instruction::ToggleOncePerBattleAbilityUsed(
+                                ToggleOncePerBattleAbilityUsedInstruction {
+                                    side_ref: *side_ref,
+                                },
+                            ),
+                        );
+                    }
+                }
+            }
+            #[cfg(not(any(feature = "gen9", feature = "champions")))]
+            {
+                // no need to check for boost at +6 because we are switching in
+                attacking_side.defense_boost += 1;
+                instructions
+                    .instruction_list
+                    .push(Instruction::Boost(BoostInstruction {
+                        side_ref: *side_ref,
+                        stat: PokemonBoostableStat::Defense,
+                        amount: 1,
+                    }));
+            }
         }
         Abilities::GRASSYSURGE => {
             if state.terrain.terrain_type != Terrain::GRASSYTERRAIN {

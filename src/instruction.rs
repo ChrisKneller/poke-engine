@@ -91,6 +91,7 @@ pub enum Instruction {
     ToggleSideTwoForceSwitch,
     ToggleTerastallized(ToggleTerastallizedInstruction),
     ToggleMegaEvolved(ToggleMegaEvolvedInstruction),
+    ToggleOncePerBattleAbilityUsed(ToggleOncePerBattleAbilityUsedInstruction),
     TeamPreviewFaintIndex(SideReference, PokemonIndex),
     ToggleTeamPreview,
 }
@@ -296,6 +297,9 @@ impl fmt::Debug for Instruction {
             Instruction::ToggleMegaEvolved(s) => {
                 write!(f, "ToggleMegaEvolved {:?}", s.side_ref)
             }
+            Instruction::ToggleOncePerBattleAbilityUsed(s) => {
+                write!(f, "ToggleOncePerBattleAbilityUsed {:?}", s.side_ref)
+            }
             Instruction::SetLastUsedMove(s) => {
                 write!(
                     f,
@@ -395,6 +399,11 @@ pub struct ToggleBatonPassingInstruction {
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct ToggleShedTailingInstruction {
+    pub side_ref: SideReference,
+}
+
+#[derive(Debug, PartialEq, Clone)]
+pub struct ToggleOncePerBattleAbilityUsedInstruction {
     pub side_ref: SideReference,
 }
 

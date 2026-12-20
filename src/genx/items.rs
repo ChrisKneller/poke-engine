@@ -946,14 +946,15 @@ pub fn item_end_of_turn(
                     instructions.instruction_list.push(ins);
                 }
             } else {
-                let damage_amount =
-                    cmp::min(active_pkmn.maxhp / 16, active_pkmn.maxhp - active_pkmn.hp);
-                let ins = Instruction::Damage(DamageInstruction {
-                    side_ref: side_ref.clone(),
-                    damage_amount: damage_amount,
-                });
-                active_pkmn.hp -= damage_amount;
-                instructions.instruction_list.push(ins);
+                let damage_amount = cmp::min(active_pkmn.maxhp / 16, active_pkmn.hp);
+                if damage_amount > 0 {
+                    let ins = Instruction::Damage(DamageInstruction {
+                        side_ref: side_ref.clone(),
+                        damage_amount: damage_amount,
+                    });
+                    active_pkmn.hp -= damage_amount;
+                    instructions.instruction_list.push(ins);
+                }
             }
         }
         Items::FLAMEORB => {

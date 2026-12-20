@@ -1,0 +1,728 @@
+#[cfg(feature = "gen9")]
+use poke_engine::choices::Choices;
+#[cfg(feature = "gen9")]
+use poke_engine::engine::abilities::Abilities;
+#[cfg(feature = "gen9")]
+use poke_engine::engine::evaluate::evaluate;
+#[cfg(feature = "gen9")]
+use poke_engine::engine::generate_instructions::generate_instructions_from_move_pair;
+#[cfg(feature = "gen9")]
+use poke_engine::engine::items::Items;
+#[cfg(feature = "gen9")]
+use poke_engine::engine::state::{MoveChoice, PokemonVolatileStatus, Weather};
+#[cfg(feature = "gen9")]
+use poke_engine::instruction::{
+    ApplyVolatileStatusInstruction, BoostInstruction, DamageInstruction, HealInstruction,
+    Instruction, StateInstructions,
+};
+#[cfg(feature = "gen9")]
+use poke_engine::state::{PokemonIndex, PokemonMoveIndex, SideReference, State};
+#[cfg(feature = "terastallization")]
+use poke_engine::state::PokemonType;
+
+#[cfg(feature = "gen9")]
+fn run_moves(state: &mut State, m1: Choices, m2: Choices) -> Vec<StateInstructions> {
+    let serialized_before = state.serialize();
+    state
+        .side_one
+        .get_active()
+        .replace_move(PokemonMoveIndex::M0, m1);
+    state
+        .side_two
+        .get_active()
+        .replace_move(PokemonMoveIndex::M0, m2);
+    let serialized_after_setup = state.serialize();
+    let _ = serialized_before;
+
+    let instructions = generate_instructions_from_move_pair(
+        state,
+        &MoveChoice::Move(PokemonMoveIndex::M0),
+        &MoveChoice::Move(PokemonMoveIndex::M0),
+        false,
+    );
+    assert_eq!(
+        serialized_after_setup,
+        state.serialize(),
+        "generate_instructions_from_move_pair must leave state unchanged"
+    );
+    instructions
+}
+
+// ============================================================================
+// 1. COVERTCLOAK + TORCHSONG + SALTCURE tests
+// ============================================================================
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_covertcloak_allows_torchsong_self_spa_boost() {
+    let mut state = State::default();
+    state.side_one.get_active().speed = 100;
+    state.side_two.get_active().speed = 50;
+    state.side_two.get_active().hp = 400;
+    state.side_two.get_active().maxhp = 400;
+    state.side_two.get_active().item = Items::COVERTCLOAK;
+
+    let instructions = run_moves(&mut state, Choices::TORCHSONG, Choices::SPLASH);
+    assert_eq!(instructions.len(), 1);
+    assert!(
+        instructions[0]
+            .instruction_list
+            .contains(&Instruction::Boost(BoostInstruction {
+                side_ref: SideReference::SideOne,
+                stat: poke_engine::state::PokemonBoostableStat::SpecialAttack,
+                amount: 1,
+            })),
+        "Covert Cloak must NOT suppress user-targeting Torch Song +1 SpA boost; got {:?}",
+        instructions[0]
+    );
+}
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_covertcloak_allows_other_user_targeting_secondaries() {
+    for mv in [Choices::RAPIDSPIN, Choices::FLAMECHARGE, Choices::TRAILBLAZE] {
+        let mut state = State::default();
+        state.side_one.get_active().speed = 100;
+        state.side_two.get_active().speed = 50;
+        state.side_two.get_active().hp = 400;
+        state.side_two.get_active().maxhp = 400;
+        state.side_two.get_active().item = Items::COVERTCLOAK;
+
+        let instructions = run_moves(&mut state, mv, Choices::SPLASH);
+        assert_eq!(instructions.len(), 1);
+        assert!(
+            instructions[0]
+                .instruction_list
+                .contains(&Instruction::Boost(BoostInstruction {
+                    side_ref: SideReference::SideOne,
+                    stat: poke_engine::state::PokemonBoostableStat::Speed,
+                    amount: 1,
+                })),
+            "Covert Cloak must NOT suppress {:?} self +1 Speed boost; got {:?}",
+            mv,
+            instructions[0]
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_covertcloak_allows_lifeorb_recoil_and_defender_stamina() {
+    let mut state = State::default();
+    state.side_one.get_active().speed = 100;
+    state.side_one.get_active().hp = 200;
+    state.side_one.get_active().maxhp = 200;
+    state.side_one.get_active().item = Items::LIFEORB;
+    state.side_two.get_active().speed = 50;
+    state.side_two.get_active().hp = 400;
+    state.side_two.get_active().maxhp = 400;
+    state.side_two.get_active().item = Items::COVERTCLOAK;
+    state.side_two.get_active().ability = Abilities::STAMINA;
+
+    let instructions = run_moves(&mut state, Choices::IRONHEAD, Choices::SPLASH);
+    assert_eq!(instructions.len(), 1);
+
+    // Flinch (opponent-targeting secondary) MUST be blocked
+    assert!(
+        !instructions[0]
+            .instruction_list
+            .iter()
+            .any(|ins| matches!(
+                ins,
+                Instruction::ApplyVolatileStatus(ApplyVolatileStatusInstruction {
+                    volatile_status: PokemonVolatileStatus::FLINCH,
+                    ..
+                })
+            )),
+        "Covert Cloak must block Iron Head flinch"
+    );
+
+    // Life Orb recoil (user-targeting negative Heal) MUST still apply
+    assert!(
+        instructions[0]
+            .instruction_list
+            .contains(&Instruction::Heal(HealInstruction {
+                side_ref: SideReference::SideOne,
+                heal_amount: -20,
+            })),
+        "Covert Cloak must NOT suppress attacker Life Orb recoil; got {:?}",
+        instructions[0]
+    );
+
+    // Defender's own Stamina (+1 Def) MUST still trigger
+    assert!(
+        instructions[0]
+            .instruction_list
+            .contains(&Instruction::Boost(BoostInstruction {
+                side_ref: SideReference::SideTwo,
+                stat: poke_engine::state::PokemonBoostableStat::Defense,
+                amount: 1,
+            })),
+        "Covert Cloak must NOT suppress defender's own Stamina boost; got {:?}",
+        instructions[0]
+    );
+}
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_saltcure_applies_normally_and_is_blocked_by_covertcloak() {
+    // Normal target: Salt Cure applies volatile status
+    let mut normal_state = State::default();
+    normal_state.side_one.get_active().speed = 100;
+    normal_state.side_two.get_active().speed = 50;
+    normal_state.side_two.get_active().hp = 400;
+    normal_state.side_two.get_active().maxhp = 400;
+
+    let normal_ins = run_moves(&mut normal_state, Choices::SALTCURE, Choices::SPLASH);
+    assert_eq!(normal_ins.len(), 1);
+    assert!(
+        normal_ins[0]
+            .instruction_list
+            .contains(&Instruction::ApplyVolatileStatus(
+                ApplyVolatileStatusInstruction {
+                    side_ref: SideReference::SideTwo,
+                    volatile_status: PokemonVolatileStatus::SALTCURE,
+                }
+            )),
+        "Salt Cure should apply SALTCURE volatile against normal target; got {:?}",
+        normal_ins[0]
+    );
+
+    // Covert Cloak target: Salt Cure deals damage but does NOT apply SALTCURE
+    let mut cloak_state = State::default();
+    cloak_state.side_one.get_active().speed = 100;
+    cloak_state.side_two.get_active().speed = 50;
+    cloak_state.side_two.get_active().hp = 400;
+    cloak_state.side_two.get_active().maxhp = 400;
+    cloak_state.side_two.get_active().item = Items::COVERTCLOAK;
+
+    let cloak_ins = run_moves(&mut cloak_state, Choices::SALTCURE, Choices::SPLASH);
+    assert_eq!(cloak_ins.len(), 1);
+    assert!(
+        !cloak_ins[0]
+            .instruction_list
+            .contains(&Instruction::ApplyVolatileStatus(
+                ApplyVolatileStatusInstruction {
+                    side_ref: SideReference::SideTwo,
+                    volatile_status: PokemonVolatileStatus::SALTCURE,
+                }
+            )),
+        "Covert Cloak MUST block Salt Cure volatile; got {:?}",
+        cloak_ins[0]
+    );
+}
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_saltcure_blocked_by_substitute_surviving_and_breaking() {
+    // Case A: Substitute survives Salt Cure
+    let mut sub_survives = State::default();
+    sub_survives.side_one.get_active().speed = 100;
+    sub_survives.side_two.get_active().speed = 50;
+    sub_survives.side_two.get_active().hp = 400;
+    sub_survives.side_two.get_active().maxhp = 400;
+    sub_survives
+        .side_two
+        .volatile_statuses
+        .insert(PokemonVolatileStatus::SUBSTITUTE);
+    sub_survives.side_two.substitute_health = 100;
+
+    let ins_survives = run_moves(&mut sub_survives, Choices::SALTCURE, Choices::SPLASH);
+    assert_eq!(ins_survives.len(), 1);
+    assert!(
+        !ins_survives[0]
+            .instruction_list
+            .contains(&Instruction::ApplyVolatileStatus(
+                ApplyVolatileStatusInstruction {
+                    side_ref: SideReference::SideTwo,
+                    volatile_status: PokemonVolatileStatus::SALTCURE,
+                }
+            )),
+        "Salt Cure MUST NOT apply when hitting a surviving Substitute; got {:?}",
+        ins_survives[0]
+    );
+
+    // Case B: Salt Cure breaks the Substitute (hit_sub == true even though sub is removed)
+    let mut sub_breaks = State::default();
+    sub_breaks.side_one.get_active().speed = 100;
+    sub_breaks.side_two.get_active().speed = 50;
+    sub_breaks.side_two.get_active().hp = 400;
+    sub_breaks.side_two.get_active().maxhp = 400;
+    sub_breaks
+        .side_two
+        .volatile_statuses
+        .insert(PokemonVolatileStatus::SUBSTITUTE);
+    sub_breaks.side_two.substitute_health = 1;
+
+    let ins_breaks = run_moves(&mut sub_breaks, Choices::SALTCURE, Choices::SPLASH);
+    assert_eq!(ins_breaks.len(), 1);
+    assert!(
+        !ins_breaks[0]
+            .instruction_list
+            .contains(&Instruction::ApplyVolatileStatus(
+                ApplyVolatileStatusInstruction {
+                    side_ref: SideReference::SideTwo,
+                    volatile_status: PokemonVolatileStatus::SALTCURE,
+                }
+            )),
+        "Salt Cure MUST NOT apply even when breaking a Substitute; got {:?}",
+        ins_breaks[0]
+    );
+
+    // Direct check on volatile_status_can_be_applied
+    assert!(
+        !sub_survives
+            .side_two
+            .get_active_immutable()
+            .volatile_status_can_be_applied(
+                &PokemonVolatileStatus::SALTCURE,
+                &sub_survives.side_two.volatile_statuses,
+                true,
+            ),
+        "volatile_status_can_be_applied should reject SALTCURE behind Substitute"
+    );
+}
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_saltcure_blocked_by_shielddust() {
+    let mut state = State::default();
+    state.side_one.get_active().speed = 100;
+    state.side_two.get_active().speed = 50;
+    state.side_two.get_active().hp = 400;
+    state.side_two.get_active().maxhp = 400;
+    state.side_two.get_active().ability = Abilities::SHIELDDUST;
+
+    let ins = run_moves(&mut state, Choices::SALTCURE, Choices::SPLASH);
+    assert_eq!(ins.len(), 1);
+    assert!(
+        !ins[0]
+            .instruction_list
+            .contains(&Instruction::ApplyVolatileStatus(
+                ApplyVolatileStatusInstruction {
+                    side_ref: SideReference::SideTwo,
+                    volatile_status: PokemonVolatileStatus::SALTCURE,
+                }
+            )),
+        "Shield Dust MUST block Salt Cure volatile; got {:?}",
+        ins[0]
+    );
+}
+
+// ============================================================================
+// 2. STELLAR Tera has_type() + BLACKSLUDGE / SOLARPOWER clamp bugs
+// ============================================================================
+
+#[test]
+#[cfg(feature = "terastallization")]
+fn test_stellar_tera_preserves_original_types_in_has_type_and_grounded() {
+    let mut state = State::default();
+    let pkmn = state.side_one.get_active();
+    pkmn.types = (PokemonType::FIRE, PokemonType::FLYING);
+    pkmn.tera_type = PokemonType::STELLAR;
+    pkmn.terastallized = true;
+
+    assert!(pkmn.has_type(&PokemonType::FIRE));
+    assert!(pkmn.has_type(&PokemonType::FLYING));
+    assert!(!pkmn.has_type(&PokemonType::STELLAR));
+    assert!(!pkmn.is_grounded());
+
+    // Non-Stellar Tera still replaces defensive types
+    pkmn.tera_type = PokemonType::WATER;
+    assert!(pkmn.has_type(&PokemonType::WATER));
+    assert!(!pkmn.has_type(&PokemonType::FIRE));
+    assert!(!pkmn.has_type(&PokemonType::FLYING));
+    assert!(pkmn.is_grounded());
+}
+
+#[test]
+#[cfg(feature = "terastallization")]
+fn test_stellar_tera_preserves_status_immunities_and_saltcure_and_blacksludge() {
+    // Stellar-Tera Fire remains immune to Will-O-Wisp
+    let mut burn_state = State::default();
+    burn_state.side_one.get_active().speed = 100;
+    burn_state.side_two.get_active().speed = 50;
+    burn_state.side_two.get_active().types = (PokemonType::FIRE, PokemonType::TYPELESS);
+    burn_state.side_two.get_active().tera_type = PokemonType::STELLAR;
+    burn_state.side_two.get_active().terastallized = true;
+
+    let burn_ins = run_moves(&mut burn_state, Choices::WILLOWISP, Choices::SPLASH);
+    for branch in &burn_ins {
+        assert!(
+            !branch
+                .instruction_list
+                .iter()
+                .any(|i| matches!(i, Instruction::ChangeStatus(_))),
+            "Stellar-Tera Fire type must stay immune to Burn; got {:?}",
+            branch
+        );
+    }
+
+    // Stellar-Tera Steel still takes 1/4 Salt Cure residual (25 out of 100 HP)
+    let mut sc_state = State::default();
+    sc_state.side_two.get_active().types = (PokemonType::STEEL, PokemonType::TYPELESS);
+    sc_state.side_two.get_active().tera_type = PokemonType::STELLAR;
+    sc_state.side_two.get_active().terastallized = true;
+    sc_state
+        .side_two
+        .volatile_statuses
+        .insert(PokemonVolatileStatus::SALTCURE);
+
+    let sc_ins = run_moves(&mut sc_state, Choices::SPLASH, Choices::SPLASH);
+    assert_eq!(sc_ins.len(), 1);
+    assert!(
+        sc_ins[0]
+            .instruction_list
+            .contains(&Instruction::Damage(DamageInstruction {
+                side_ref: SideReference::SideTwo,
+                damage_amount: 25,
+            })),
+        "Stellar-Tera Steel must still take 1/4 Salt Cure damage (25); got {:?}",
+        sc_ins[0]
+    );
+
+    // Stellar-Tera Poison still heals from Black Sludge
+    let mut sludge_state = State::default();
+    sludge_state.side_one.get_active().types = (PokemonType::POISON, PokemonType::TYPELESS);
+    sludge_state.side_one.get_active().tera_type = PokemonType::STELLAR;
+    sludge_state.side_one.get_active().terastallized = true;
+    sludge_state.side_one.get_active().item = Items::BLACKSLUDGE;
+    sludge_state.side_one.get_active().hp = 50;
+
+    let sludge_ins = run_moves(&mut sludge_state, Choices::SPLASH, Choices::SPLASH);
+    assert_eq!(sludge_ins.len(), 1);
+    assert!(
+        sludge_ins[0]
+            .instruction_list
+            .iter()
+            .any(|i| matches!(i, Instruction::Heal(_))),
+        "Stellar-Tera Poison must heal from Black Sludge; got {:?}",
+        sludge_ins[0]
+    );
+}
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_solarpower_damage_at_full_hp_and_low_hp_clamp() {
+    // Full HP (100/100) in Sun must take 12 damage (NOT 0!)
+    let mut full_hp = State::default();
+    full_hp.weather.weather_type = Weather::SUN;
+    full_hp.side_two.get_active().ability = Abilities::SOLARPOWER;
+    full_hp.side_two.get_active().hp = 100;
+    full_hp.side_two.get_active().maxhp = 100;
+
+    let full_ins = run_moves(&mut full_hp, Choices::SPLASH, Choices::SPLASH);
+    assert_eq!(full_ins.len(), 1);
+    assert!(
+        full_ins[0]
+            .instruction_list
+            .contains(&Instruction::Damage(DamageInstruction {
+                side_ref: SideReference::SideTwo,
+                damage_amount: 12,
+            })),
+        "Solar Power must deal 1/8 maxhp (12) at full HP; got {:?}",
+        full_ins[0]
+    );
+
+    // Low HP (5/100) in Sun must clamp damage to 5 (NOT 12 / negative HP!)
+    let mut low_hp = State::default();
+    low_hp.weather.weather_type = Weather::SUN;
+    low_hp.side_two.get_active().ability = Abilities::SOLARPOWER;
+    low_hp.side_two.get_active().hp = 5;
+    low_hp.side_two.get_active().maxhp = 100;
+
+    let low_ins = run_moves(&mut low_hp, Choices::SPLASH, Choices::SPLASH);
+    assert_eq!(low_ins.len(), 1);
+    assert!(
+        low_ins[0]
+            .instruction_list
+            .contains(&Instruction::Damage(DamageInstruction {
+                side_ref: SideReference::SideTwo,
+                damage_amount: 5,
+            })),
+        "Solar Power must clamp damage to remaining HP (5); got {:?}",
+        low_ins[0]
+    );
+}
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_blacksludge_damage_at_full_hp_and_low_hp_clamp() {
+    // Non-Poison at full HP (100/100) must take damage (NOT 0!)
+    let mut full_hp = State::default();
+    full_hp.side_one.get_active().item = Items::BLACKSLUDGE;
+    full_hp.side_one.get_active().hp = 100;
+    full_hp.side_one.get_active().maxhp = 100;
+
+    let full_ins = run_moves(&mut full_hp, Choices::SPLASH, Choices::SPLASH);
+    assert_eq!(full_ins.len(), 1);
+    assert!(
+        full_ins[0]
+            .instruction_list
+            .contains(&Instruction::Damage(DamageInstruction {
+                side_ref: SideReference::SideOne,
+                damage_amount: 6,
+            })),
+        "Black Sludge must damage non-Poison at full HP; got {:?}",
+        full_ins[0]
+    );
+
+    // Non-Poison at low HP (3/100) must clamp damage to 3 (NOT 6 / negative HP!)
+    let mut low_hp = State::default();
+    low_hp.side_one.get_active().item = Items::BLACKSLUDGE;
+    low_hp.side_one.get_active().hp = 3;
+    low_hp.side_one.get_active().maxhp = 100;
+
+    let low_ins = run_moves(&mut low_hp, Choices::SPLASH, Choices::SPLASH);
+    assert_eq!(low_ins.len(), 1);
+    assert!(
+        low_ins[0]
+            .instruction_list
+            .contains(&Instruction::Damage(DamageInstruction {
+                side_ref: SideReference::SideOne,
+                damage_amount: 3,
+            })),
+        "Black Sludge must clamp damage to remaining HP (3); got {:?}",
+        low_ins[0]
+    );
+}
+
+// ============================================================================
+// 3. INTREPIDSWORD / DAUNTLESSSHIELD once-per-battle in Gen 9 + wire format
+// ============================================================================
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_intrepidsword_activates_only_once_per_battle_in_gen9() {
+    let mut state = State::default();
+    state
+        .side_two
+        .get_active()
+        .replace_move(PokemonMoveIndex::M0, Choices::SPLASH);
+    state.side_one.pokemon[PokemonIndex::P1].ability = Abilities::INTREPIDSWORD;
+    state.side_one.pokemon[PokemonIndex::P1].base_ability = Abilities::INTREPIDSWORD;
+    let initial_serialized = state.serialize();
+
+    // Turn 1: Switch in P1 (Intrepid Sword triggers: +1 Atk)
+    let t1 = generate_instructions_from_move_pair(
+        &mut state,
+        &MoveChoice::Switch(PokemonIndex::P1),
+        &MoveChoice::Move(PokemonMoveIndex::M0),
+        false,
+    );
+    assert_eq!(t1.len(), 1);
+    state.apply_instructions(&t1[0].instruction_list);
+    assert_eq!(state.side_one.active_index, PokemonIndex::P1);
+    assert_eq!(
+        state.side_one.attack_boost, 1,
+        "First switch-in should grant +1 Attack"
+    );
+
+    // Turn 2: Switch back to P0 (clears boost)
+    let t2 = generate_instructions_from_move_pair(
+        &mut state,
+        &MoveChoice::Switch(PokemonIndex::P0),
+        &MoveChoice::Move(PokemonMoveIndex::M0),
+        false,
+    );
+    assert_eq!(t2.len(), 1);
+    state.apply_instructions(&t2[0].instruction_list);
+    assert_eq!(state.side_one.active_index, PokemonIndex::P0);
+    assert_eq!(state.side_one.attack_boost, 0);
+
+    // Turn 3: Re-enter P1 (Intrepid Sword must NOT trigger a second time in Gen 9!)
+    let t3 = generate_instructions_from_move_pair(
+        &mut state,
+        &MoveChoice::Switch(PokemonIndex::P1),
+        &MoveChoice::Move(PokemonMoveIndex::M0),
+        false,
+    );
+    assert_eq!(t3.len(), 1);
+    state.apply_instructions(&t3[0].instruction_list);
+    assert_eq!(state.side_one.active_index, PokemonIndex::P1);
+    assert_eq!(
+        state.side_one.attack_boost, 0,
+        "Second switch-in in Gen 9 MUST NOT grant Intrepid Sword boost again"
+    );
+
+    // Reverse all 3 turns and verify clean MCTS rollback
+    state.reverse_instructions(&t3[0].instruction_list);
+    state.reverse_instructions(&t2[0].instruction_list);
+    state.reverse_instructions(&t1[0].instruction_list);
+    assert_eq!(state.serialize(), initial_serialized);
+
+    // After full rollback, switching in P1 again must trigger Intrepid Sword cleanly
+    let t1_again = generate_instructions_from_move_pair(
+        &mut state,
+        &MoveChoice::Switch(PokemonIndex::P1),
+        &MoveChoice::Move(PokemonMoveIndex::M0),
+        false,
+    );
+    state.apply_instructions(&t1_again[0].instruction_list);
+    assert_eq!(
+        state.side_one.attack_boost, 1,
+        "After reversing tree instructions, Intrepid Sword must be available again"
+    );
+}
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_dauntlessshield_activates_only_once_per_battle_in_gen9() {
+    let mut state = State::default();
+    state
+        .side_two
+        .get_active()
+        .replace_move(PokemonMoveIndex::M0, Choices::SPLASH);
+    state.side_one.pokemon[PokemonIndex::P1].ability = Abilities::DAUNTLESSSHIELD;
+    state.side_one.pokemon[PokemonIndex::P1].base_ability = Abilities::DAUNTLESSSHIELD;
+    let initial_serialized = state.serialize();
+
+    let t1 = generate_instructions_from_move_pair(
+        &mut state,
+        &MoveChoice::Switch(PokemonIndex::P1),
+        &MoveChoice::Move(PokemonMoveIndex::M0),
+        false,
+    );
+    state.apply_instructions(&t1[0].instruction_list);
+    assert_eq!(state.side_one.defense_boost, 1);
+
+    let t2 = generate_instructions_from_move_pair(
+        &mut state,
+        &MoveChoice::Switch(PokemonIndex::P0),
+        &MoveChoice::Move(PokemonMoveIndex::M0),
+        false,
+    );
+    state.apply_instructions(&t2[0].instruction_list);
+    assert_eq!(state.side_one.defense_boost, 0);
+
+    let t3 = generate_instructions_from_move_pair(
+        &mut state,
+        &MoveChoice::Switch(PokemonIndex::P1),
+        &MoveChoice::Move(PokemonMoveIndex::M0),
+        false,
+    );
+    state.apply_instructions(&t3[0].instruction_list);
+    assert_eq!(
+        state.side_one.defense_boost, 0,
+        "Second switch-in in Gen 9 MUST NOT grant Dauntless Shield boost again"
+    );
+
+    state.reverse_instructions(&t3[0].instruction_list);
+    state.reverse_instructions(&t2[0].instruction_list);
+    state.reverse_instructions(&t1[0].instruction_list);
+    assert_eq!(state.serialize(), initial_serialized);
+}
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_state_serialize_deserialize_wire_format_unchanged() {
+    let state = State::default();
+    let pkmn_wire = state.side_one.get_active_immutable().serialize();
+    assert_eq!(
+        pkmn_wire.split(',').count(),
+        29,
+        "Pokemon wire format MUST remain exactly 29 comma-separated fields for Foul Play compatibility"
+    );
+
+    let full_wire = state.serialize();
+    let roundtrip = State::deserialize(&full_wire);
+    assert_eq!(roundtrip.serialize(), full_wire);
+}
+
+// ============================================================================
+// 4. evaluate.rs: USED_TERA rebalance (-35.0) + WISH credit
+// ============================================================================
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_used_tera_penalty_is_rebalanced_to_minus_35() {
+    let base = State::default();
+    let mut s1_tera = base.clone();
+    s1_tera.side_one.get_active().terastallized = true;
+
+    let mut s2_tera = base.clone();
+    s2_tera.side_two.get_active().terastallized = true;
+
+    assert_eq!(evaluate(&s1_tera) - evaluate(&base), -35.0);
+    assert_eq!(evaluate(&s2_tera) - evaluate(&base), 35.0);
+}
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_wish_credit_in_evaluate_side() {
+    let mut base = State::default();
+    base.side_one.get_active().maxhp = 400;
+    base.side_one.get_active().hp = 400;
+    base.side_two.get_active().maxhp = 400;
+    base.side_two.get_active().hp = 400;
+
+    // 1. Expired wish (turns == 0) gives zero credit even if amount > 0 and HP missing
+    let mut expired = base.clone();
+    expired.side_one.get_active().hp = 200;
+    let mut expired_with_amt = expired.clone();
+    expired_with_amt.side_one.wish = (0, 200);
+    assert_eq!(evaluate(&expired_with_amt), evaluate(&expired));
+
+    // 2. Active wish when all alive Pokemon are at full HP gives zero credit
+    let mut full_hp_wish = base.clone();
+    full_hp_wish.side_one.wish = (2, 200);
+    assert_eq!(evaluate(&full_hp_wish), evaluate(&base));
+
+    // 3. Active wish with only a fainted Pokemon missing HP gives zero credit
+    let mut fainted_only = base.clone();
+    fainted_only.side_one.pokemon[PokemonIndex::P1].maxhp = 400;
+    fainted_only.side_one.pokemon[PokemonIndex::P1].hp = 0;
+    let mut fainted_only_wish = fainted_only.clone();
+    fainted_only_wish.side_one.wish = (2, 200);
+    assert_eq!(evaluate(&fainted_only_wish), evaluate(&fainted_only));
+
+    // 4. Active wish with active Pokemon missing 50% HP (200/400) gives modest credit (25.0)
+    let mut half_hp = base.clone();
+    half_hp.side_one.get_active().hp = 200;
+    let mut half_hp_wish = half_hp.clone();
+    half_hp_wish.side_one.wish = (2, 200);
+    let half_delta = evaluate(&half_hp_wish) - evaluate(&half_hp);
+    assert!(
+        (half_delta - 25.0).abs() < 1e-4,
+        "Expected +25.0 Wish credit for 50% missing HP, got {}",
+        half_delta
+    );
+
+    // 5. Partial missing HP (300/400 = 25% missing) gives smaller credit (12.5)
+    let mut quarter_missing = base.clone();
+    quarter_missing.side_one.get_active().hp = 300;
+    let mut quarter_missing_wish = quarter_missing.clone();
+    quarter_missing_wish.side_one.wish = (1, 200);
+    let quarter_delta = evaluate(&quarter_missing_wish) - evaluate(&quarter_missing);
+    assert!(
+        (quarter_delta - 12.5).abs() < 1e-4,
+        "Expected +12.5 Wish credit for 25% missing HP, got {}",
+        quarter_delta
+    );
+    assert!(quarter_delta < half_delta);
+
+    // 6. Benched teammate missing HP (Wish-pass target) also receives credit, capped at 25.0
+    let mut bench_hurt = base.clone();
+    bench_hurt.side_one.pokemon[PokemonIndex::P1].maxhp = 300;
+    bench_hurt.side_one.pokemon[PokemonIndex::P1].hp = 30;
+    let mut bench_hurt_wish = bench_hurt.clone();
+    bench_hurt_wish.side_one.wish = (2, 267);
+    let bench_delta = evaluate(&bench_hurt_wish) - evaluate(&bench_hurt);
+    assert!(
+        (bench_delta - 25.0).abs() < 1e-4,
+        "Expected capped +25.0 Wish credit for hurt bench teammate, got {}",
+        bench_delta
+    );
+
+    // 7. Symmetry: side_two getting the same Wish gives -25.0
+    let mut s2_half = base.clone();
+    s2_half.side_two.get_active().hp = 200;
+    let mut s2_half_wish = s2_half.clone();
+    s2_half_wish.side_two.wish = (2, 200);
+    let s2_delta = evaluate(&s2_half_wish) - evaluate(&s2_half);
+    assert!(
+        (s2_delta + 25.0).abs() < 1e-4,
+        "Expected symmetric -25.0 Wish credit for side_two, got {}",
+        s2_delta
+    );
+}

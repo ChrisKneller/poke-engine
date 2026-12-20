@@ -1722,6 +1722,22 @@ fn before_move(
     modify_choice(state, choice, defender_choice, attacking_side);
 
     ability_modify_attack_being_used(state, choice, defender_choice, attacking_side);
+
+    if state
+        .get_side_immutable(&attacking_side.get_other_side())
+        .get_active_immutable()
+        .item
+        == Items::COVERTCLOAK
+        && choice.category != MoveCategory::Status
+    {
+        if let Some(secondaries) = &mut choice.secondaries {
+            secondaries.retain(|s| s.target != MoveTarget::Opponent);
+            if secondaries.is_empty() {
+                choice.secondaries = None;
+            }
+        }
+    }
+
     ability_modify_attack_against(state, choice, defender_choice, attacking_side);
 
     item_modify_attack_being_used(state, choice, attacking_side);
@@ -3821,15 +3837,7 @@ fn run_move(
         }
     }
 
-    if state
-        .get_side_immutable(&attacking_side.get_other_side())
-        .get_active_immutable()
-        .item
-        == Items::COVERTCLOAK
-    {
-        state.reverse_instructions(&instructions.instruction_list);
-        final_instructions.push(instructions);
-    } else if let Some(secondaries_vec) = &choice.secondaries {
+    if let Some(secondaries_vec) = &choice.secondaries {
         state.reverse_instructions(&instructions.instruction_list);
         let instructions_vec_after_secondaries = get_instructions_from_secondaries(
             state,
