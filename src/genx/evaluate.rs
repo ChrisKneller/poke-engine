@@ -345,6 +345,38 @@ fn evaluate_wish(side: &Side) -> f32 {
     evaluate_wish_with_weight(side, wish_eval_weight())
 }
 
+fn regen_pivot_eval_scale() -> f32 {
+    static S: OnceLock<f32> = OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("POKE_ENGINE_REGEN_PIVOT_EVAL")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.5))
+            .unwrap_or(1.0)
+    })
+}
+
+pub fn evaluate_regen_pivot_with_scale(side: &Side, opp_side: &Side, scale: f32) -> f32 {
+    if scale <= 0.0 || !side.force_switch || side.visible_alive_pkmn() <= 1 {
+        return 0.0;
+    }
+    let active = side.get_active_immutable();
+    if active.hp <= 0
+        || active.hp >= active.maxhp
+        || active.maxhp <= 0
+        || active.ability != Abilities::REGENERATOR
+    {
+        return 0.0;
+    }
+    let opp_active = opp_side.get_active_immutable();
+    if opp_active.hp > 0 && opp_active.ability == Abilities::NEUTRALIZINGGAS {
+        return 0.0;
+    }
+    let regen_heal = (active.maxhp / 3).min(active.maxhp - active.hp) as f32;
+    scale * POKEMON_HP * (regen_heal / active.maxhp as f32)
+}
+
 fn evaluate_side(side: &Side, opp_side: &Side) -> f32 {
     let mut score = 0.0;
 
@@ -398,6 +430,7 @@ fn evaluate_side(side: &Side, opp_side: &Side) -> f32 {
     score += side.side_conditions.tailwind as f32 * TAILWIND;
     score += side.side_conditions.healing_wish as f32 * HEALING_WISH;
     score += evaluate_wish(side);
+    score += evaluate_regen_pivot_with_scale(side, opp_side, regen_pivot_eval_scale());
 
     score
 }
@@ -433,5 +466,60 @@ mod wish_weight_tests {
         // Full-HP team yields 0.0 regardless of weight
         side.get_active().hp = 500;
         assert_eq!(evaluate_wish_with_weight(&side, 25.0), 0.0);
+    }
+
+    #[test]
+    fn regen_pivot_credit_applies_only_on_valid_force_switch() {
+        let mut side = Side::default();
+        let opp = Side::default();
+        side.force_switch = true;
+        // Make active Alomomola injured (267/534 -> regen_heal = 178 -> +33.33)
+        // and ensure >= 2 alive Pokémon on side (Side::default() has 6 alive or set p1).
+        side.pokemon.pkmn[1].maxhp = 500;
+        side.pokemon.pkmn[1].hp = 500;
+        let active = side.get_active();
+        active.maxhp = 534;
+        active.hp = 267;
+        active.ability = Abilities::REGENERATOR;
+
+        let got = evaluate_regen_pivot_with_scale(&side, &opp, 1.0);
+        assert!(
+            (got - (100.0 * 178.0 / 534.0)).abs() < 1e-4,
+            "expected ~33.333, got {}",
+            got
+        );
+        assert_eq!(evaluate_regen_pivot_with_scale(&side, &opp, 0.0), 0.0);
+
+        // Partial missing HP caps at (maxhp - hp)
+        side.get_active().hp = 480;
+        let partial = evaluate_regen_pivot_with_scale(&side, &opp, 1.0);
+        assert!(
+            (partial - (100.0 * 54.0 / 534.0)).abs() < 1e-4,
+            "expected ~10.112, got {}",
+            partial
+        );
+
+        // Disabled when not force_switch, full HP, fainted, Neutralizing Gas, or last mon
+        side.get_active().hp = 267;
+        side.force_switch = false;
+        assert_eq!(evaluate_regen_pivot_with_scale(&side, &opp, 1.0), 0.0);
+        side.force_switch = true;
+
+        side.get_active().hp = 534;
+        assert_eq!(evaluate_regen_pivot_with_scale(&side, &opp, 1.0), 0.0);
+
+        side.get_active().hp = 0;
+        assert_eq!(evaluate_regen_pivot_with_scale(&side, &opp, 1.0), 0.0);
+
+        side.get_active().hp = 267;
+        let mut opp_ngas = Side::default();
+        opp_ngas.get_active().hp = 100;
+        opp_ngas.get_active().ability = Abilities::NEUTRALIZINGGAS;
+        assert_eq!(evaluate_regen_pivot_with_scale(&side, &opp_ngas, 1.0), 0.0);
+
+        for idx in 1..6 {
+            side.pokemon.pkmn[idx].hp = 0;
+        }
+        assert_eq!(evaluate_regen_pivot_with_scale(&side, &opp, 1.0), 0.0);
     }
 }
