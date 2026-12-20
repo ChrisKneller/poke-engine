@@ -36,6 +36,11 @@ const DUAL_DEFENSE_SYNERGY_PER_STAGE: f32 = 12.0;
 const BULKY_OFFENSE_SYNERGY_PER_STAGE: f32 = 8.0;
 const RECOVERY_DEFENSE_SYNERGY_PER_STAGE: f32 = 6.0;
 
+// Penalize scarce recovery PP (< 5) so stall/balance lines account for PP attrition
+// (especially vs Pressure) instead of valuing 1 PP Recover the same as 8 PP.
+const RECOVERY_PP_SCARCITY_THRESHOLD: i8 = 5;
+const RECOVERY_PP_SCARCITY_PER_MISSING: f32 = -4.0;
+
 const POKEMON_FROZEN: f32 = -40.0;
 const POKEMON_ASLEEP: f32 = -25.0;
 const POKEMON_PARALYZED: f32 = -25.0;
@@ -156,6 +161,8 @@ fn evaluate_pokemon(pokemon: &Pokemon) -> f32 {
         score += 10.0;
     }
 
+    score += evaluate_recovery_pp(pokemon);
+
     // without this a low hp pokemon could get a negative score and incentivize the other side
     // to keep it alive
     if score < 0.0 {
@@ -167,30 +174,53 @@ fn evaluate_pokemon(pokemon: &Pokemon) -> f32 {
     score
 }
 
+fn is_recovery_move(id: Choices) -> bool {
+    matches!(
+        id,
+        Choices::RECOVER
+            | Choices::MOONLIGHT
+            | Choices::SOFTBOILED
+            | Choices::SLACKOFF
+            | Choices::ROOST
+            | Choices::SYNTHESIS
+            | Choices::MORNINGSUN
+            | Choices::SHOREUP
+            | Choices::MILKDRINK
+            | Choices::HEALORDER
+            | Choices::REST
+            | Choices::STRENGTHSAP
+            | Choices::WISH
+            | Choices::JUNGLEHEALING
+            | Choices::LIFEDEW
+            | Choices::LUNARBLESSING
+    )
+}
+
+fn evaluate_recovery_pp(pokemon: &Pokemon) -> f32 {
+    let mut best_pp: Option<i8> = None;
+    for mv in pokemon.moves.into_iter() {
+        if is_recovery_move(mv.id) {
+            let pp = mv.pp.max(0);
+            best_pp = Some(match best_pp {
+                Some(cur) => cur.max(pp),
+                None => pp,
+            });
+        }
+    }
+    match best_pp {
+        Some(pp) if pp < RECOVERY_PP_SCARCITY_THRESHOLD => {
+            (RECOVERY_PP_SCARCITY_THRESHOLD - pp) as f32 * RECOVERY_PP_SCARCITY_PER_MISSING
+        }
+        _ => 0.0,
+    }
+}
+
 fn has_recovery_move(pokemon: &Pokemon) -> bool {
     for mv in pokemon.moves.into_iter() {
         if mv.disabled || mv.pp <= 0 {
             continue;
         }
-        if matches!(
-            mv.id,
-            Choices::RECOVER
-                | Choices::MOONLIGHT
-                | Choices::SOFTBOILED
-                | Choices::SLACKOFF
-                | Choices::ROOST
-                | Choices::SYNTHESIS
-                | Choices::MORNINGSUN
-                | Choices::SHOREUP
-                | Choices::MILKDRINK
-                | Choices::HEALORDER
-                | Choices::REST
-                | Choices::STRENGTHSAP
-                | Choices::WISH
-                | Choices::JUNGLEHEALING
-                | Choices::LIFEDEW
-                | Choices::LUNARBLESSING
-        ) {
+        if is_recovery_move(mv.id) {
             return true;
         }
     }

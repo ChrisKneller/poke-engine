@@ -267,10 +267,10 @@ fn test_multi_stat_and_recovery_synergy() {
         "Usable recovery move should boost stacked defensive setup eval"
     );
 
-    // Out-of-PP or disabled recovery move should NOT grant recovery synergy
+    // Out-of-PP loses recovery synergy AND incurs the -20.0 depleted recovery PP penalty
     let mut s_no_pp = s_with_rec.clone();
     s_no_pp.side_one.get_active().moves.m0.pp = 0;
-    assert_eq!(evaluate(&s_no_pp), evaluate(&s_no_rec));
+    assert_eq!(evaluate(&s_no_pp), evaluate(&s_no_rec) - 20.0);
 
     let mut s_disabled = s_with_rec.clone();
     s_disabled.side_one.get_active().moves.m0.disabled = true;
@@ -509,4 +509,53 @@ fn test_evaluate_antisymmetry_on_side_swap() {
         "Expected exact antisymmetry: {} vs -({})",
         e2, e2_swapped
     );
+}
+
+#[test]
+fn test_recovery_pp_scarcity_below_threshold() {
+    // Base mon with no recovery move is completely unaffected
+    let no_rec = make_neutral_state();
+    let base_no_rec = evaluate(&no_rec);
+    assert_eq!(base_no_rec, 0.0);
+
+    // Base mon with Recover at full 8 PP
+    let make_recover_state = |pp: i8, disabled: bool| {
+        let mut s = make_neutral_state();
+        let p1 = s.side_one.get_active();
+        p1.replace_move(PokemonMoveIndex::M0, Choices::RECOVER);
+        p1.moves[&PokemonMoveIndex::M0].pp = pp;
+        p1.moves[&PokemonMoveIndex::M0].disabled = disabled;
+        s
+    };
+
+    let base_8 = evaluate(&make_recover_state(8, false));
+    assert_eq!(base_8, base_no_rec);
+    assert_eq!(evaluate(&make_recover_state(5, false)), base_8);
+
+    // Exact linear scarcity step-down of -4.0 per missing PP below 5
+    for (pp, expected_delta) in [(4, -4.0), (3, -8.0), (2, -12.0), (1, -16.0), (0, -20.0)] {
+        let delta = evaluate(&make_recover_state(pp, false)) - base_8;
+        assert_eq!(
+            delta, expected_delta,
+            "Expected delta {} at pp={}, got {}",
+            expected_delta, pp, delta
+        );
+    }
+
+    // Disabled recovery move still reflects real PP (temporary Encore/Disable != drained PP)
+    assert_eq!(evaluate(&make_recover_state(6, true)), base_8);
+    assert_eq!(evaluate(&make_recover_state(2, true)) - base_8, -12.0);
+
+    // Multiple recovery moves use the highest PP (no double penalty)
+    let mut s_two_rec = make_recover_state(1, false);
+    {
+        let p1 = s_two_rec.side_one.get_active();
+        p1.replace_move(PokemonMoveIndex::M1, Choices::WISH);
+        p1.moves[&PokemonMoveIndex::M1].pp = 4;
+    }
+    assert_eq!(evaluate(&s_two_rec) - base_8, -4.0);
+
+    // Antisymmetry with scarce PP
+    let s_low = make_recover_state(1, false);
+    assert_eq!(evaluate(&s_low), -evaluate(&swap_sides(&s_low)));
 }
