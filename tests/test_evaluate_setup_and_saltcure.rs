@@ -667,3 +667,47 @@ fn test_loaded_dice_two_to_five_hits_uses_4_5_expected_damage() {
         ratio_vs_none
     );
 }
+
+#[test]
+#[cfg(any(feature = "gen9", feature = "champions"))]
+fn test_population_bomb_widelens_hits_ten_times() {
+    use poke_engine::choices::Choices;
+    use poke_engine::engine::generate_instructions::generate_instructions_from_move_pair;
+    use poke_engine::engine::items::Items;
+    use poke_engine::engine::state::MoveChoice;
+    use poke_engine::instruction::Instruction;
+    use poke_engine::state::{PokemonMoveIndex, SideReference};
+
+    let mut state = State::default();
+    let p1 = state.side_one.get_active();
+    p1.item = Items::WIDELENS;
+    p1.replace_move(PokemonMoveIndex::M0, Choices::POPULATIONBOMB);
+
+    let p2 = state.side_two.get_active();
+    p2.maxhp = 500;
+    p2.hp = 500;
+    p2.replace_move(PokemonMoveIndex::M0, Choices::SPLASH);
+
+    let ins = generate_instructions_from_move_pair(
+        &mut state,
+        &MoveChoice::Move(PokemonMoveIndex::M0),
+        &MoveChoice::Move(PokemonMoveIndex::M0),
+        false,
+    );
+    let max_hit_count = ins
+        .iter()
+        .map(|si| {
+            si.instruction_list
+                .iter()
+                .filter(|i| {
+                    matches!(
+                        i,
+                        Instruction::Damage(d) if d.side_ref == SideReference::SideTwo
+                    )
+                })
+                .count()
+        })
+        .max()
+        .unwrap_or(0);
+    assert_eq!(max_hit_count, 10);
+}

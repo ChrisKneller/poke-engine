@@ -471,3 +471,79 @@ fn test_imposter_direct_ability_on_switch_in_and_out_and_wire_format() {
     state.reverse_instructions(&ins.instruction_list);
     assert_eq!(state.serialize(), before);
 }
+
+#[test]
+fn test_pretransformed_ditto_switch_out_does_not_panic_and_reverts_stats() {
+    let mut state = State::default();
+    let ditto = state.side_one.get_active();
+    ditto.id = PokemonName::DITTO;
+    ditto.level = 100;
+    ditto.evs = (252, 0, 0, 0, 0, 0);
+    ditto.nature = poke_engine::state::PokemonNature::SERIOUS;
+    ditto.base_ability = Abilities::IMPOSTER;
+    ditto.ability = Abilities::ORICHALCUMPULSE;
+    ditto.base_types = (PokemonType::NORMAL, PokemonType::TYPELESS);
+    ditto.types = (PokemonType::FIGHTING, PokemonType::DRAGON);
+    ditto.attack = 369;
+    ditto.defense = 266;
+    ditto.special_attack = 206;
+    ditto.special_defense = 236;
+    ditto.speed = 405;
+    ditto.transform_backup = None;
+    state
+        .side_one
+        .volatile_statuses
+        .insert(PokemonVolatileStatus::TRANSFORM);
+
+    let mut out_ins = poke_engine::instruction::StateInstructions::default();
+    poke_engine::engine::abilities::ability_on_switch_out(
+        &mut state,
+        &SideReference::SideOne,
+        &mut out_ins,
+    );
+
+    let reverted = state.side_one.get_active_immutable();
+    assert!(!state
+        .side_one
+        .volatile_statuses
+        .contains(&PokemonVolatileStatus::TRANSFORM));
+    assert_eq!(reverted.ability, Abilities::IMPOSTER);
+    assert_eq!(reverted.moves.m0.id, Choices::TRANSFORM);
+    // Base 48 stat at level 100 with 31 IV / 0 EV / neutral nature = 132
+    assert_eq!(reverted.attack, 132);
+    assert_eq!(reverted.speed, 132);
+    assert_eq!(reverted.types, (PokemonType::NORMAL, PokemonType::TYPELESS));
+}
+
+#[test]
+fn test_pretransformed_non_ditto_without_base_stats_switch_out_does_not_panic() {
+    let mut state = State::default();
+    let mon = state.side_one.get_active();
+    mon.id = PokemonName::MEW;
+    mon.base_ability = Abilities::SYNCHRONIZE;
+    mon.ability = Abilities::ORICHALCUMPULSE;
+    mon.attack = 300;
+    mon.speed = 350;
+    mon.transform_backup = None;
+    state
+        .side_one
+        .volatile_statuses
+        .insert(PokemonVolatileStatus::TRANSFORM);
+
+    let mut out_ins = poke_engine::instruction::StateInstructions::default();
+    poke_engine::engine::abilities::ability_on_switch_out(
+        &mut state,
+        &SideReference::SideOne,
+        &mut out_ins,
+    );
+
+    let reverted = state.side_one.get_active_immutable();
+    assert!(!state
+        .side_one
+        .volatile_statuses
+        .contains(&PokemonVolatileStatus::TRANSFORM));
+    assert_eq!(reverted.ability, Abilities::SYNCHRONIZE);
+    assert_eq!(reverted.moves.m0.id, Choices::TRANSFORM);
+    assert_eq!(reverted.attack, 300);
+    assert_eq!(reverted.speed, 350);
+}

@@ -2456,9 +2456,9 @@ pub fn generate_instructions_from_move(
                 };
         }
         MultiHitMove::PopulationBomb => {
-            // population bomb checks accuracy each time but lets approximate
+            // population bomb checks accuracy each time (Wide Lens = 99% per hit -> 90.4% hits all 10)
             hit_count = if state.get_side(&attacking_side).get_active().item == Items::WIDELENS {
-                9
+                10
             } else {
                 6
             };

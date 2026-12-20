@@ -1148,10 +1148,21 @@ pub fn revert_transform_on_switch_out(
             backup.moves,
         ),
         None => {
-            let stats = active_pkmn.calculate_stats_from_base_stats();
+            let reverted_stats = if active_pkmn.id.try_base_stats().is_some() {
+                let stats = active_pkmn.calculate_stats_from_base_stats();
+                (stats.1, stats.2, stats.3, stats.4, stats.5)
+            } else {
+                (
+                    active_pkmn.attack,
+                    active_pkmn.defense,
+                    active_pkmn.special_attack,
+                    active_pkmn.special_defense,
+                    active_pkmn.speed,
+                )
+            };
             (
                 active_pkmn.base_types,
-                (stats.1, stats.2, stats.3, stats.4, stats.5),
+                reverted_stats,
                 [
                     (Choices::TRANSFORM, 16),
                     (Choices::NONE, 0),
