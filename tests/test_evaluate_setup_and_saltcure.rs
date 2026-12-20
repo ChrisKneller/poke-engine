@@ -342,7 +342,8 @@ fn test_normal_offensive_boosts_remain_well_calibrated() {
     let mut s_dd = base.clone();
     s_dd.side_one.attack_boost = 1;
     s_dd.side_one.speed_boost = 1;
-    assert_eq!(evaluate(&s_dd), 60.0);
+    // +1 Atk (30) + +1 Spe (30) + offense/speed sweeper synergy (18) = 78.0
+    assert_eq!(evaluate(&s_dd), 78.0);
 
     // Intimidate (-1 Atk) and Draco Meteor (-2 SpA) remain unchanged
     let mut s_intim = base.clone();
@@ -558,4 +559,111 @@ fn test_recovery_pp_scarcity_below_threshold() {
     // Antisymmetry with scarce PP
     let s_low = make_recover_state(1, false);
     assert_eq!(evaluate(&s_low), -evaluate(&swap_sides(&s_low)));
+}
+
+#[test]
+fn test_offense_speed_synergy_and_unaware_bypass_setup_alarm() {
+    let mut base = make_neutral_state();
+    // +2/+2 Dragon Dance = 2.0*30 + 2.0*30 + 2*18 = 156.0 (> 1 full mon at 130.0)
+    let mut s_dd2 = base.clone();
+    s_dd2.side_one.attack_boost = 2;
+    s_dd2.side_one.speed_boost = 2;
+    assert_eq!(evaluate(&s_dd2), 156.0);
+
+    // Teravolt Kyurem-B vs living Unaware opponent adds +12.0 per offense stage (+24.0 at +2)
+    base.side_two.get_active().ability = Abilities::UNAWARE;
+    let mut s_kb = base.clone();
+    s_kb.side_one.get_active().ability = Abilities::TERAVOLT;
+    s_kb.side_one.attack_boost = 2;
+    s_kb.side_one.speed_boost = 2;
+    assert_eq!(evaluate(&s_kb), 180.0);
+
+    // Exact side-swap antisymmetry
+    assert_eq!(evaluate(&s_kb), -evaluate(&swap_sides(&s_kb)));
+
+    // Alarm disappears once opponent Unaware mon has fainted
+    let mut s_kb_no_unaware = s_kb.clone();
+    s_kb_no_unaware.side_two.get_active().hp = 0;
+    let no_unaware_base = {
+        let mut b = base.clone();
+        b.side_two.get_active().hp = 0;
+        b
+    };
+    assert_eq!(evaluate(&s_kb_no_unaware) - evaluate(&no_unaware_base), 156.0);
+
+    // Signature Unaware-bypass move (Sunsteel Strike) also triggers the alarm while usable
+    let mut s_ndm = base.clone();
+    s_ndm
+        .side_one
+        .get_active()
+        .replace_move(PokemonMoveIndex::M0, Choices::SUNSTEELSTRIKE);
+    s_ndm.side_one.attack_boost = 2;
+    s_ndm.side_one.speed_boost = 2;
+    assert_eq!(evaluate(&s_ndm), 180.0);
+    s_ndm.side_one.get_active().moves.m0.pp = 0;
+    assert_eq!(evaluate(&s_ndm), 156.0);
+}
+
+#[test]
+fn test_loaded_dice_two_to_five_hits_uses_4_5_expected_damage() {
+    use poke_engine::engine::generate_instructions::generate_instructions_from_move_pair;
+    use poke_engine::engine::state::MoveChoice;
+    use poke_engine::instruction::Instruction;
+    use poke_engine::state::SideReference;
+
+    let run_icicle_spear = |item: Items, ability: Abilities| -> i16 {
+        let mut st = State::default();
+        let p1 = st.side_one.get_active();
+        p1.level = 100;
+        p1.types = (PokemonType::ICE, PokemonType::TYPELESS);
+        p1.attack = 300;
+        p1.item = item;
+        p1.ability = ability;
+        p1.replace_move(PokemonMoveIndex::M0, Choices::ICICLESPEAR);
+
+        let p2 = st.side_two.get_active();
+        p2.level = 100;
+        p2.types = (PokemonType::NORMAL, PokemonType::TYPELESS);
+        p2.hp = 1000;
+        p2.maxhp = 1000;
+        p2.defense = 250;
+        p2.ability = Abilities::NONE;
+        p2.replace_move(PokemonMoveIndex::M0, Choices::SPLASH);
+
+        let ins = generate_instructions_from_move_pair(
+            &mut st,
+            &MoveChoice::Move(PokemonMoveIndex::M0),
+            &MoveChoice::Move(PokemonMoveIndex::M0),
+            false,
+        );
+        ins[0]
+            .instruction_list
+            .iter()
+            .filter_map(|i| match i {
+                Instruction::Damage(d) if d.side_ref == SideReference::SideTwo => {
+                    Some(d.damage_amount)
+                }
+                _ => None,
+            })
+            .sum()
+    };
+
+    let dmg_none = run_icicle_spear(Items::NONE, Abilities::NONE) as f32;
+    let dmg_dice = run_icicle_spear(Items::LOADEDDICE, Abilities::NONE) as f32;
+    let dmg_skill_link = run_icicle_spear(Items::NONE, Abilities::SKILLLINK) as f32;
+
+    // Loaded Dice (4.5 expected hits) sits cleanly between 3 hits (none) and 5 hits (Skill Link)
+    assert!(
+        dmg_dice > dmg_none * 1.4 && dmg_dice < dmg_skill_link,
+        "Expected Loaded Dice dmg ({}) to reflect ~4.5 hits between {} (3) and {} (5)",
+        dmg_dice,
+        dmg_none,
+        dmg_skill_link
+    );
+    let ratio_vs_none = dmg_dice / dmg_none;
+    assert!(
+        (ratio_vs_none - 1.5).abs() < 0.08,
+        "Expected Loaded Dice / None ratio ~1.5 (4.5/3), got {:.3}",
+        ratio_vs_none
+    );
 }

@@ -2407,6 +2407,15 @@ pub fn generate_instructions_from_move(
         } else {
             Some((fixed_damage, fixed_damage))
         }
+    } else if matches!(choice.multi_hit(), MultiHitMove::TwoToFiveHits)
+        && attacker.ability != Abilities::SKILLLINK
+        && attacker.item == Items::LOADEDDICE
+    {
+        // Loaded Dice hits 4 (50%) or 5 (50%) times in Gen 9 (expected 4.5 hits).
+        // Keep hit_count = 4 and scale base power by 1.125 so total expected damage matches 4.5.
+        let mut ld_choice = choice.clone();
+        ld_choice.base_power *= 1.125;
+        calculate_damage(state, &attacking_side, &ld_choice, DamageRolls::Max)
     } else {
         calculate_damage(state, &attacking_side, &choice, DamageRolls::Max)
     };

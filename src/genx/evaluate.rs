@@ -33,8 +33,10 @@ const POKEMON_BOOST_MULTIPLIER_NEG_6: f32 = -3.3;
 
 // Synergy bonuses for stacked defensive / multi-stat win-condition setup
 const DUAL_DEFENSE_SYNERGY_PER_STAGE: f32 = 12.0;
-const BULKY_OFFENSE_SYNERGY_PER_STAGE: f32 = 8.0;
+const BULKY_OFFENSE_SYNERGY_PER_STAGE: f32 = 12.0;
 const RECOVERY_DEFENSE_SYNERGY_PER_STAGE: f32 = 6.0;
+const OFFENSE_SPEED_SYNERGY_PER_STAGE: f32 = 18.0;
+const UNAWARE_BYPASS_SETUP_PER_STAGE: f32 = 12.0;
 
 // Penalize scarce recovery PP (< 5) so stall/balance lines account for PP attrition
 // (especially vs Pressure) instead of valuing 1 PP Recover the same as 8 PP.
@@ -235,7 +237,30 @@ fn evaluate_salt_cure(pokemon: &Pokemon) -> f32 {
     }
 }
 
-fn evaluate_active_boosts(side: &Side, pokemon: &Pokemon) -> f32 {
+fn side_has_living_unaware(side: &Side) -> bool {
+    side.pokemon
+        .into_iter()
+        .any(|pkmn| pkmn.hp > 0 && pkmn.ability == Abilities::UNAWARE)
+}
+
+fn bypasses_unaware(pokemon: &Pokemon) -> bool {
+    if matches!(
+        pokemon.ability,
+        Abilities::TERAVOLT | Abilities::TURBOBLAZE | Abilities::MOLDBREAKER
+    ) {
+        return true;
+    }
+    pokemon.moves.into_iter().any(|mv| {
+        !mv.disabled
+            && mv.pp > 0
+            && matches!(
+                mv.id,
+                Choices::SUNSTEELSTRIKE | Choices::PHOTONGEYSER | Choices::MOONGEISTBEAM
+            )
+    })
+}
+
+fn evaluate_active_boosts(side: &Side, opp_side: &Side, pokemon: &Pokemon) -> f32 {
     let mut score = 0.0;
     score += get_boost_multiplier(side.attack_boost) * POKEMON_ATTACK_BOOST;
     score += get_boost_multiplier(side.defense_boost) * POKEMON_DEFENSE_BOOST;
@@ -243,9 +268,21 @@ fn evaluate_active_boosts(side: &Side, pokemon: &Pokemon) -> f32 {
     score += get_boost_multiplier(side.special_defense_boost) * POKEMON_SPECIAL_DEFENSE_BOOST;
     score += get_boost_multiplier(side.speed_boost) * POKEMON_SPEED_BOOST;
 
+    let off_stage = side.attack_boost.max(side.special_attack_boost).max(0) as f32;
+    let spe_stage = side.speed_boost.max(0) as f32;
     let def_stage = side.defense_boost.max(0) as f32;
     let spd_stage = side.special_defense_boost.max(0) as f32;
     let total_def_stages = def_stage + spd_stage;
+
+    if off_stage > 0.0 {
+        let off_spe_stages = off_stage.min(spe_stage);
+        if off_spe_stages > 0.0 {
+            score += off_spe_stages * OFFENSE_SPEED_SYNERGY_PER_STAGE;
+        }
+        if bypasses_unaware(pokemon) && side_has_living_unaware(opp_side) {
+            score += off_stage * UNAWARE_BYPASS_SETUP_PER_STAGE;
+        }
+    }
 
     if total_def_stages > 0.0 {
         let dual_def_stages = def_stage.min(spd_stage);
@@ -253,7 +290,6 @@ fn evaluate_active_boosts(side: &Side, pokemon: &Pokemon) -> f32 {
             score += dual_def_stages * DUAL_DEFENSE_SYNERGY_PER_STAGE;
         }
 
-        let off_stage = side.attack_boost.max(side.special_attack_boost).max(0) as f32;
         let bulky_off_stages = def_stage.max(spd_stage).min(off_stage);
         if bulky_off_stages > 0.0 {
             score += bulky_off_stages * BULKY_OFFENSE_SYNERGY_PER_STAGE;
@@ -292,7 +328,7 @@ fn evaluate_wish(side: &Side) -> f32 {
     }
 }
 
-fn evaluate_side(side: &Side) -> f32 {
+fn evaluate_side(side: &Side, opp_side: &Side) -> f32 {
     let mut score = 0.0;
 
     let mut iter = side.pokemon.into_iter();
@@ -327,7 +363,7 @@ fn evaluate_side(side: &Side) -> f32 {
                     score += CONFUSION;
                 }
 
-                score += evaluate_active_boosts(side, pkmn);
+                score += evaluate_active_boosts(side, opp_side, pkmn);
             }
         }
         if pkmn.terastallized {
@@ -350,5 +386,6 @@ fn evaluate_side(side: &Side) -> f32 {
 }
 
 pub fn evaluate(state: &State) -> f32 {
-    evaluate_side(&state.side_one) - evaluate_side(&state.side_two)
+    evaluate_side(&state.side_one, &state.side_two)
+        - evaluate_side(&state.side_two, &state.side_one)
 }
