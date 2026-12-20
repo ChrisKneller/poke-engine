@@ -693,6 +693,7 @@ impl Into<Pokemon> for PyPokemon {
             terastallized: self.terastallized,
             tera_type: PokemonType::from_str(&self.tera_type).unwrap(),
             once_per_battle_ability_used: false,
+            transform_backup: None,
             moves: PokemonMoves {
                 m0: moves_vec[0].clone().into(),
                 m1: moves_vec[1].clone().into(),
