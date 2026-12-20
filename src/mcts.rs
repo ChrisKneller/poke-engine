@@ -6,6 +6,7 @@ use crate::state::State;
 use rand::prelude::*;
 use rand::rng;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 #[cfg(target_arch = "wasm32")]
@@ -17,6 +18,46 @@ use std::time::Instant;
 fn sigmoid(x: f32) -> f32 {
     // Tuned so that ~200 points is very close to 1.0
     1.0 / (1.0 + (-0.0125 * x).exp())
+}
+
+fn ucb_exploration_c() -> f32 {
+    static C: OnceLock<f32> = OnceLock::new();
+    *C.get_or_init(|| {
+        std::env::var("POKE_ENGINE_UCB_C")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.1, 5.0))
+            .unwrap_or(std::f32::consts::SQRT_2)
+    })
+}
+
+fn eval_abs_weight() -> f32 {
+    static W: OnceLock<f32> = OnceLock::new();
+    *W.get_or_init(|| {
+        std::env::var("POKE_ENGINE_EVAL_ABS_WEIGHT")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+            .unwrap_or(0.0)
+    })
+}
+
+fn blend_rollout_eval(eval: f32, root_eval: f32, abs_weight: f32) -> f32 {
+    let delta = eval - root_eval;
+    if abs_weight == 0.0 {
+        delta
+    } else {
+        (1.0 - abs_weight) * delta + abs_weight * eval
+    }
+}
+
+fn ucb1_with_c(total_score: f32, visits: u32, parent_visits: u32, c: f32) -> f32 {
+    if visits == 0 {
+        return f32::INFINITY;
+    }
+    (total_score / visits as f32) + c * ((parent_visits as f32).ln() / visits as f32).sqrt()
 }
 
 #[derive(Debug)]
@@ -197,7 +238,7 @@ impl Node {
         let battle_is_over = state.battle_is_over();
         if battle_is_over == 0.0 {
             let eval = evaluate(state);
-            sigmoid(eval - root_eval)
+            sigmoid(blend_rollout_eval(eval, *root_eval, eval_abs_weight()))
         } else {
             if battle_is_over == -1.0 {
                 0.0
@@ -217,12 +258,12 @@ pub struct MoveNode {
 
 impl MoveNode {
     pub fn ucb1(&self, parent_visits: u32) -> f32 {
-        if self.visits == 0 {
-            return f32::INFINITY;
-        }
-        let score = (self.total_score / self.visits as f32)
-            + (2.0 * (parent_visits as f32).ln() / self.visits as f32).sqrt();
-        score
+        ucb1_with_c(
+            self.total_score,
+            self.visits,
+            parent_visits,
+            ucb_exploration_c(),
+        )
     }
     pub fn average_score(&self) -> f32 {
         let score = self.total_score / self.visits as f32;
@@ -357,4 +398,54 @@ pub fn perform_mcts(
     };
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ucb1_default_matches_original_formula() {
+        let total = 12.5_f32;
+        let visits = 25_u32;
+        let parent_visits = 400_u32;
+        let original = (total / visits as f32)
+            + (2.0 * (parent_visits as f32).ln() / visits as f32).sqrt();
+        let got = ucb1_with_c(total, visits, parent_visits, std::f32::consts::SQRT_2);
+        assert!(
+            (got - original).abs() < 1e-5,
+            "got={} expected={}",
+            got,
+            original
+        );
+    }
+
+    #[test]
+    fn ucb1_lower_c_reduces_exploration_term() {
+        let default_val = ucb1_with_c(10.0, 20, 500, std::f32::consts::SQRT_2);
+        let lower_val = ucb1_with_c(10.0, 20, 500, 0.85);
+        assert!(
+            lower_val < default_val,
+            "expected lower_val ({}) < default_val ({})",
+            lower_val,
+            default_val
+        );
+        assert_eq!(ucb1_with_c(0.0, 0, 100, 0.85), f32::INFINITY);
+    }
+
+    #[test]
+    fn blend_rollout_eval_default_is_pure_delta() {
+        assert_eq!(blend_rollout_eval(175.0, 120.0, 0.0), 55.0);
+        assert_eq!(blend_rollout_eval(-80.0, 20.0, 0.0), -100.0);
+    }
+
+    #[test]
+    fn blend_rollout_eval_rewards_holding_winning_position() {
+        let win_hold = blend_rollout_eval(200.0, 200.0, 0.3);
+        let lose_hold = blend_rollout_eval(-200.0, -200.0, 0.3);
+        assert!((win_hold - 60.0).abs() < 1e-5, "got={}", win_hold);
+        assert!((lose_hold + 60.0).abs() < 1e-5, "got={}", lose_hold);
+        assert!(sigmoid(win_hold) > 0.5);
+        assert!(sigmoid(lose_hold) < 0.5);
+    }
 }
