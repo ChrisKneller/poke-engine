@@ -714,6 +714,110 @@ fn test_used_tera_penalty_is_rebalanced_to_minus_35() {
 
 #[test]
 #[cfg(feature = "gen9")]
+fn test_per_pokemon_tera_penalty_and_sanitization() {
+    let base = State::default();
+
+    // Custom penalty on alive side_one mon applies that exact penalty
+    let mut s1_custom = base.clone();
+    s1_custom.side_one.get_active().terastallized = true;
+    s1_custom.side_one.get_active().tera_penalty = Some(-90.0);
+    assert_eq!(evaluate(&s1_custom) - evaluate(&base), -90.0);
+
+    // Penalty persists even when the terastallized mon faints (hp = 0)
+    let mut base_fainted = base.clone();
+    base_fainted.side_one.pokemon[PokemonIndex::P1].hp = 0;
+    let mut s1_fainted_tera = base_fainted.clone();
+    s1_fainted_tera.side_one.pokemon[PokemonIndex::P1].terastallized = true;
+    s1_fainted_tera.side_one.pokemon[PokemonIndex::P1].tera_penalty = Some(-90.0);
+    assert_eq!(evaluate(&s1_fainted_tera) - evaluate(&base_fainted), -90.0);
+
+    // None falls back to global default (-35.0)
+    let mut s1_none = base.clone();
+    s1_none.side_one.get_active().terastallized = true;
+    s1_none.side_one.get_active().tera_penalty = None;
+    assert_eq!(evaluate(&s1_none) - evaluate(&base), -35.0);
+
+    // Out-of-range values clamp to [-150.0, 0.0], NaN falls back to default (-35.0)
+    let mut s1_low = base.clone();
+    s1_low.side_one.get_active().terastallized = true;
+    s1_low.side_one.get_active().tera_penalty = Some(-250.0);
+    assert_eq!(evaluate(&s1_low) - evaluate(&base), -150.0);
+
+    let mut s1_high = base.clone();
+    s1_high.side_one.get_active().terastallized = true;
+    s1_high.side_one.get_active().tera_penalty = Some(10.0);
+    assert_eq!(evaluate(&s1_high) - evaluate(&base), 0.0);
+
+    let mut s1_nan = base.clone();
+    s1_nan.side_one.get_active().terastallized = true;
+    s1_nan.side_one.get_active().tera_penalty = Some(f32::NAN);
+    assert_eq!(evaluate(&s1_nan) - evaluate(&base), -35.0);
+
+    // Setting tera_penalty on side_one does not affect side_two's tera penalty
+    let mut both_tera = base.clone();
+    both_tera.side_one.get_active().tera_penalty = Some(-90.0);
+    both_tera.side_two.get_active().terastallized = true;
+    assert_eq!(evaluate(&both_tera) - evaluate(&base), 35.0);
+
+    let mut both_tera_active = base.clone();
+    both_tera_active.side_one.get_active().terastallized = true;
+    both_tera_active.side_one.get_active().tera_penalty = Some(-90.0);
+    both_tera_active.side_two.get_active().terastallized = true;
+    assert_eq!(evaluate(&both_tera_active) - evaluate(&base), -90.0 + 35.0);
+}
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_wire_roundtrip_preserves_once_per_battle_and_tera_penalty() {
+    let mut state = State::default();
+    assert_eq!(
+        state.side_one.get_active_immutable().serialize().split(',').count(),
+        29
+    );
+
+    // Only once_per_battle_ability_used = true -> 30 fields and roundtrips
+    state.side_one.pokemon[PokemonIndex::P1].once_per_battle_ability_used = true;
+    assert_eq!(
+        state.side_one.pokemon[PokemonIndex::P1].serialize().split(',').count(),
+        30
+    );
+
+    // Both once_per_battle_ability_used = true and tera_penalty = Some(-85.0) -> 31 fields
+    state.side_one.get_active().once_per_battle_ability_used = true;
+    state.side_one.get_active().tera_penalty = Some(-85.0);
+    assert_eq!(
+        state.side_one.get_active_immutable().serialize().split(',').count(),
+        31
+    );
+
+    // Only tera_penalty set -> 31 fields with false for field 29
+    state.side_one.pokemon[PokemonIndex::P2].tera_penalty = Some(-20.0);
+    assert_eq!(
+        state.side_one.pokemon[PokemonIndex::P2].serialize().split(',').count(),
+        31
+    );
+
+    let full_wire = state.serialize();
+    let roundtrip = State::deserialize(&full_wire);
+    assert!(roundtrip.side_one.get_active_immutable().once_per_battle_ability_used);
+    assert_eq!(
+        roundtrip.side_one.get_active_immutable().tera_penalty,
+        Some(-85.0)
+    );
+    assert!(roundtrip.side_one.pokemon[PokemonIndex::P1].once_per_battle_ability_used);
+    assert_eq!(roundtrip.side_one.pokemon[PokemonIndex::P1].tera_penalty, None);
+    assert!(!roundtrip.side_one.pokemon[PokemonIndex::P2].once_per_battle_ability_used);
+    assert_eq!(
+        roundtrip.side_one.pokemon[PokemonIndex::P2].tera_penalty,
+        Some(-20.0)
+    );
+    assert!(!roundtrip.side_one.pokemon[PokemonIndex::P3].once_per_battle_ability_used);
+    assert_eq!(roundtrip.side_one.pokemon[PokemonIndex::P3].tera_penalty, None);
+    assert_eq!(roundtrip.serialize(), full_wire);
+}
+
+#[test]
+#[cfg(feature = "gen9")]
 fn test_wish_credit_in_evaluate_side() {
     let mut base = State::default();
     base.side_one.get_active().maxhp = 400;

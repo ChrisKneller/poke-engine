@@ -608,6 +608,8 @@ pub struct PyPokemon {
     pub tera_type: String,
     #[pyo3(set)]
     pub once_per_battle_ability_used: bool,
+    #[pyo3(set)]
+    pub tera_penalty: Option<f32>,
     pub moves: Vec<PyMove>,
 }
 
@@ -648,6 +650,7 @@ impl From<Pokemon> for PyPokemon {
             terastallized: other.terastallized,
             tera_type: other.tera_type.to_string(),
             once_per_battle_ability_used: other.once_per_battle_ability_used,
+            tera_penalty: other.tera_penalty,
             moves: other
                 .moves
                 .into_iter()
@@ -696,6 +699,10 @@ impl Into<Pokemon> for PyPokemon {
             terastallized: self.terastallized,
             tera_type: PokemonType::from_str(&self.tera_type).unwrap(),
             once_per_battle_ability_used: self.once_per_battle_ability_used,
+            tera_penalty: self
+                .tera_penalty
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(-150.0, 0.0)),
             transform_backup: None,
             moves: PokemonMoves {
                 m0: moves_vec[0].clone().into(),
@@ -736,6 +743,7 @@ impl PyPokemon {
         terastallized=false,
         tera_type="typeless".to_string(),
         once_per_battle_ability_used=false,
+        tera_penalty=None,
     ))]
     fn new(
         id: String,
@@ -763,6 +771,7 @@ impl PyPokemon {
         terastallized: bool,
         tera_type: String,
         once_per_battle_ability_used: bool,
+        tera_penalty: Option<f32>,
     ) -> Self {
         if base_ability == "" {
             base_ability = ability.clone();
@@ -792,6 +801,9 @@ impl PyPokemon {
             terastallized,
             tera_type,
             once_per_battle_ability_used,
+            tera_penalty: tera_penalty
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(-150.0, 0.0)),
             moves,
         }
     }

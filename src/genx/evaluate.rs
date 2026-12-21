@@ -624,7 +624,7 @@ fn evaluate_side(side: &Side, opp_side: &Side) -> f32 {
     let has_switch = side.visible_alive_pkmn() > 1;
 
     let mut iter = side.pokemon.into_iter();
-    let mut used_tera = false;
+    let mut used_tera_pen: Option<f32> = None;
     while let Some(pkmn) = iter.next() {
         if pkmn.hp > 0 {
             let mon_score =
@@ -660,11 +660,16 @@ fn evaluate_side(side: &Side, opp_side: &Side) -> f32 {
             }
         }
         if pkmn.terastallized {
-            used_tera = true;
+            used_tera_pen = Some(
+                pkmn.tera_penalty
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(-150.0, 0.0))
+                    .unwrap_or_else(used_tera_penalty),
+            );
         }
     }
-    if used_tera {
-        score += used_tera_penalty();
+    if let Some(pen) = used_tera_pen {
+        score += pen;
     }
 
     score += side.side_conditions.reflect as f32 * REFLECT;

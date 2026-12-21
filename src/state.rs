@@ -885,6 +885,7 @@ pub struct Pokemon {
     pub terastallized: bool,
     pub tera_type: PokemonType,
     pub once_per_battle_ability_used: bool,
+    pub tera_penalty: Option<f32>,
     pub transform_backup: Option<Box<TransformBackup>>,
     pub moves: PokemonMoves,
 }
@@ -916,6 +917,7 @@ impl Default for Pokemon {
             terastallized: false,
             tera_type: PokemonType::NORMAL,
             once_per_battle_ability_used: false,
+            tera_penalty: None,
             transform_backup: None,
             moves: PokemonMoves {
                 m0: Default::default(),
@@ -978,7 +980,7 @@ impl Pokemon {
             "{};{};{};{};{};{}",
             self.evs.0, self.evs.1, self.evs.2, self.evs.3, self.evs.4, self.evs.5
         );
-        format!(
+        let base = format!(
             "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             self.id,
             self.level,
@@ -1009,7 +1011,18 @@ impl Pokemon {
             self.mega_evolved,
             self.terastallized,
             self.tera_type.to_string(),
-        )
+        );
+        let sanitized_pen = self
+            .tera_penalty
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(-150.0, 0.0));
+        if let Some(pen) = sanitized_pen {
+            format!("{},{},{}", base, self.once_per_battle_ability_used, pen)
+        } else if self.once_per_battle_ability_used {
+            format!("{},true", base)
+        } else {
+            base
+        }
     }
 
     pub fn deserialize(serialized: &str) -> Pokemon {
@@ -1063,7 +1076,15 @@ impl Pokemon {
             mega_evolved: split[26].parse::<bool>().unwrap(),
             terastallized: split[27].parse::<bool>().unwrap(),
             tera_type: PokemonType::from_str(split[28]).unwrap(),
-            once_per_battle_ability_used: false,
+            once_per_battle_ability_used: split
+                .get(29)
+                .and_then(|s| s.parse::<bool>().ok())
+                .unwrap_or(false),
+            tera_penalty: split
+                .get(30)
+                .and_then(|s| s.parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(-150.0, 0.0)),
             transform_backup: None,
         }
     }
