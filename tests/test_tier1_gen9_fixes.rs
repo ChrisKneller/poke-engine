@@ -615,6 +615,71 @@ fn test_dauntlessshield_activates_only_once_per_battle_in_gen9() {
 
 #[test]
 #[cfg(feature = "gen9")]
+fn test_preseeded_once_per_battle_ability_used_blocks_first_switch_boost() {
+    let mut state = State::default();
+    state
+        .side_two
+        .get_active()
+        .replace_move(PokemonMoveIndex::M0, Choices::SPLASH);
+
+    // P1: Zacian-Crowned whose Intrepid Sword was already spent earlier in battle
+    state.side_one.pokemon[PokemonIndex::P1].ability = Abilities::INTREPIDSWORD;
+    state.side_one.pokemon[PokemonIndex::P1].base_ability = Abilities::INTREPIDSWORD;
+    state.side_one.pokemon[PokemonIndex::P1].once_per_battle_ability_used = true;
+
+    // P2: Zamazenta-Crowned whose Dauntless Shield was already spent earlier in battle
+    state.side_one.pokemon[PokemonIndex::P2].ability = Abilities::DAUNTLESSSHIELD;
+    state.side_one.pokemon[PokemonIndex::P2].base_ability = Abilities::DAUNTLESSSHIELD;
+    state.side_one.pokemon[PokemonIndex::P2].once_per_battle_ability_used = true;
+
+    // P3: Fresh Zacian-Crowned whose Intrepid Sword has NOT been spent yet
+    state.side_one.pokemon[PokemonIndex::P3].ability = Abilities::INTREPIDSWORD;
+    state.side_one.pokemon[PokemonIndex::P3].base_ability = Abilities::INTREPIDSWORD;
+    state.side_one.pokemon[PokemonIndex::P3].once_per_battle_ability_used = false;
+
+    let initial_serialized = state.serialize();
+
+    // Switching in pre-spent Intrepid Sword MUST NOT grant +1 Atk
+    let t1 = generate_instructions_from_move_pair(
+        &mut state,
+        &MoveChoice::Switch(PokemonIndex::P1),
+        &MoveChoice::Move(PokemonMoveIndex::M0),
+        false,
+    );
+    state.apply_instructions(&t1[0].instruction_list);
+    assert_eq!(state.side_one.attack_boost, 0);
+    assert!(state.side_one.pokemon[PokemonIndex::P1].once_per_battle_ability_used);
+
+    // Switching in pre-spent Dauntless Shield MUST NOT grant +1 Def
+    let t2 = generate_instructions_from_move_pair(
+        &mut state,
+        &MoveChoice::Switch(PokemonIndex::P2),
+        &MoveChoice::Move(PokemonMoveIndex::M0),
+        false,
+    );
+    state.apply_instructions(&t2[0].instruction_list);
+    assert_eq!(state.side_one.defense_boost, 0);
+    assert!(state.side_one.pokemon[PokemonIndex::P2].once_per_battle_ability_used);
+
+    // Switching in fresh Intrepid Sword MUST grant +1 Atk and toggle flag to true
+    let t3 = generate_instructions_from_move_pair(
+        &mut state,
+        &MoveChoice::Switch(PokemonIndex::P3),
+        &MoveChoice::Move(PokemonMoveIndex::M0),
+        false,
+    );
+    state.apply_instructions(&t3[0].instruction_list);
+    assert_eq!(state.side_one.attack_boost, 1);
+    assert!(state.side_one.pokemon[PokemonIndex::P3].once_per_battle_ability_used);
+
+    state.reverse_instructions(&t3[0].instruction_list);
+    state.reverse_instructions(&t2[0].instruction_list);
+    state.reverse_instructions(&t1[0].instruction_list);
+    assert_eq!(state.serialize(), initial_serialized);
+}
+
+#[test]
+#[cfg(feature = "gen9")]
 fn test_state_serialize_deserialize_wire_format_unchanged() {
     let state = State::default();
     let pkmn_wire = state.side_one.get_active_immutable().serialize();
