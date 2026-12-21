@@ -20,7 +20,7 @@ fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-0.0125 * x).exp())
 }
 
-fn ucb_exploration_c() -> f32 {
+pub(crate) fn ucb_exploration_c() -> f32 {
     static C: OnceLock<f32> = OnceLock::new();
     *C.get_or_init(|| {
         std::env::var("POKE_ENGINE_UCB_C")
@@ -32,7 +32,7 @@ fn ucb_exploration_c() -> f32 {
     })
 }
 
-fn eval_abs_weight() -> f32 {
+pub(crate) fn eval_abs_weight() -> f32 {
     static W: OnceLock<f32> = OnceLock::new();
     *W.get_or_init(|| {
         std::env::var("POKE_ENGINE_EVAL_ABS_WEIGHT")
@@ -44,7 +44,7 @@ fn eval_abs_weight() -> f32 {
     })
 }
 
-fn blend_rollout_eval(eval: f32, root_eval: f32, abs_weight: f32) -> f32 {
+pub(crate) fn blend_rollout_eval(eval: f32, root_eval: f32, abs_weight: f32) -> f32 {
     let delta = eval - root_eval;
     if abs_weight == 0.0 {
         delta

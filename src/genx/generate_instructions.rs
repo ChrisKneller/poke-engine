@@ -2335,14 +2335,16 @@ pub fn generate_instructions_from_move(
     // to matter
     let (attacker_side, defender_side) = state.get_both_sides(&attacking_side);
     let active = attacker_side.get_active();
-    if active.moves[&choice.move_index].pp < 10 {
-        let pp_decrement_amount = if choice.target == MoveTarget::Opponent
+    let cur_pp = active.moves[&choice.move_index].pp;
+    if cur_pp > 0 && (cur_pp < 10 || crate::engine::evaluate::pp_eval_scale() > 0.0) {
+        let pp_decrement_amount = (if choice.target == MoveTarget::Opponent
             && defender_side.get_active_immutable().ability == Abilities::PRESSURE
         {
             2
         } else {
             1
-        };
+        })
+        .min(cur_pp);
         incoming_instructions
             .instruction_list
             .push(Instruction::DecrementPP(DecrementPPInstruction {

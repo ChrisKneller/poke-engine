@@ -9039,7 +9039,8 @@ fn test_pressure_caused_double_pp_decrement() {
             Instruction::DecrementPP(DecrementPPInstruction {
                 side_ref: SideReference::SideOne,
                 move_index: PokemonMoveIndex::M0,
-                amount: 2,
+                // Pressure tries to deduct 2 PP, clamped to remaining pp=1 so PP never goes negative.
+                amount: 1,
             }),
             Instruction::Damage(DamageInstruction {
                 side_ref: SideReference::SideTwo,

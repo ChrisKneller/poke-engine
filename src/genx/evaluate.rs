@@ -1,4 +1,5 @@
 use super::abilities::Abilities;
+use super::damage_calc::type_effectiveness_modifier;
 use super::items::Items;
 use super::state::PokemonVolatileStatus;
 use crate::choices::{Choices, MoveCategory};
@@ -95,7 +96,17 @@ fn evaluate_burned(pokemon: &Pokemon) -> f32 {
 
     let mut multiplier = 0.0;
     for mv in pokemon.moves.into_iter() {
-        if mv.choice.category == MoveCategory::Physical {
+        if mv.choice.category == MoveCategory::Physical
+            && !matches!(
+                mv.id,
+                Choices::SEISMICTOSS
+                    | Choices::NIGHTSHADE
+                    | Choices::SUPERFANG
+                    | Choices::RUINATION
+                    | Choices::ENDEAVOR
+                    | Choices::FINALGAMBIT
+            )
+        {
             multiplier += 1.0;
         }
     }
@@ -146,30 +157,106 @@ fn evaluate_hazards(pokemon: &Pokemon, side: &Side) -> f32 {
     score
 }
 
-fn evaluate_pokemon(pokemon: &Pokemon) -> f32 {
+pub(crate) fn pp_eval_scale() -> f32 {
+    static W: OnceLock<f32> = OnceLock::new();
+    *W.get_or_init(|| {
+        std::env::var("POKE_ENGINE_PP_EVAL_SCALE")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 3.0))
+            .unwrap_or(0.0)
+    })
+}
+
+fn regen_cushion_scale() -> f32 {
+    static W: OnceLock<f32> = OnceLock::new();
+    *W.get_or_init(|| {
+        std::env::var("POKE_ENGINE_REGEN_CUSHION")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 0.75))
+            .unwrap_or(0.0)
+    })
+}
+
+fn haze_boost_scale() -> f32 {
+    static W: OnceLock<f32> = OnceLock::new();
+    *W.get_or_init(|| {
+        std::env::var("POKE_ENGINE_HAZE_BOOST_SCALE")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.1, 1.0))
+            .unwrap_or(1.0)
+    })
+}
+
+pub fn evaluate_move_pp_with_scale(pokemon: &Pokemon, scale: f32) -> f32 {
+    if scale <= 0.0 {
+        return evaluate_recovery_pp(pokemon);
+    }
+    let mut best_rec_pp: Option<i8> = None;
+    let mut move_score = 0.0;
+    for mv in pokemon.moves.into_iter() {
+        if mv.id == Choices::NONE {
+            continue;
+        }
+        if is_recovery_move(mv.id) {
+            let pp = mv.pp.max(0).min(16);
+            best_rec_pp = Some(match best_rec_pp {
+                Some(cur) => cur.max(pp),
+                None => pp,
+            });
+        } else {
+            let pp = mv.pp.max(0).min(32);
+            move_score += 3.0 * (pp as f32).sqrt();
+        }
+    }
+    let rec_score = match best_rec_pp {
+        Some(pp) => 10.0 * (pp as f32).sqrt(),
+        None => 0.0,
+    };
+    scale * (rec_score + move_score)
+}
+
+fn evaluate_pokemon(pokemon: &Pokemon, has_switch: bool) -> f32 {
     let mut score = 0.0;
     score += POKEMON_HP * pokemon.hp as f32 / pokemon.maxhp as f32;
 
-    match pokemon.status {
-        PokemonStatus::BURN => score += evaluate_burned(pokemon),
-        PokemonStatus::FREEZE => score += POKEMON_FROZEN,
-        PokemonStatus::SLEEP => score += POKEMON_ASLEEP,
-        PokemonStatus::PARALYZE => score += POKEMON_PARALYZED,
-        PokemonStatus::TOXIC => score += evaluate_poison(pokemon, POKEMON_TOXIC),
-        PokemonStatus::POISON => score += evaluate_poison(pokemon, POKEMON_POISONED),
-        PokemonStatus::NONE => {}
+    let mut status_score = match pokemon.status {
+        PokemonStatus::BURN => evaluate_burned(pokemon),
+        PokemonStatus::FREEZE => POKEMON_FROZEN,
+        PokemonStatus::SLEEP => POKEMON_ASLEEP,
+        PokemonStatus::PARALYZE => POKEMON_PARALYZED,
+        PokemonStatus::TOXIC => evaluate_poison(pokemon, POKEMON_TOXIC),
+        PokemonStatus::POISON => evaluate_poison(pokemon, POKEMON_POISONED),
+        PokemonStatus::NONE => 0.0,
+    };
+    if status_score < 0.0 && pokemon.ability == Abilities::NATURALCURE && has_switch {
+        status_score *= 0.25;
     }
+    score += status_score;
 
     if pokemon.item != Items::NONE {
         score += 10.0;
     }
 
-    score += evaluate_recovery_pp(pokemon);
+    let pp_scale = pp_eval_scale();
+    if pp_scale <= 0.0 {
+        score += evaluate_recovery_pp(pokemon);
+    }
 
     // without this a low hp pokemon could get a negative score and incentivize the other side
     // to keep it alive
     if score < 0.0 {
         score = 0.0;
+    }
+
+    if pp_scale > 0.0 {
+        // Add concave PP asset post-clamp so low-HP mons preserve PP sensitivity.
+        score += evaluate_move_pp_with_scale(pokemon, pp_scale);
     }
 
     score += POKEMON_ALIVE;
@@ -231,10 +318,20 @@ fn has_recovery_move(pokemon: &Pokemon) -> bool {
 }
 
 fn evaluate_salt_cure(pokemon: &Pokemon) -> f32 {
-    if pokemon.has_type(&PokemonType::WATER) || pokemon.has_type(&PokemonType::STEEL) {
+    if pokemon.ability == Abilities::MAGICGUARD {
+        return 0.0;
+    }
+    let base = if pokemon.has_type(&PokemonType::WATER) || pokemon.has_type(&PokemonType::STEEL) {
         SALT_CURE_WATER_STEEL
     } else {
         SALT_CURE
+    };
+    if pokemon.ability == Abilities::POISONHEAL
+        && matches!(pokemon.status, PokemonStatus::POISON | PokemonStatus::TOXIC)
+    {
+        base * 0.25
+    } else {
+        base
     }
 }
 
@@ -302,29 +399,55 @@ fn opp_ignores_spd_boosts(opp_pokemon: &Pokemon, our_pokemon: &Pokemon) -> bool 
         .any(|mv| !mv.disabled && mv.pp > 0 && mv.id == Choices::FROSTBREATH)
 }
 
-fn evaluate_active_boosts(side: &Side, opp_side: &Side, pokemon: &Pokemon) -> f32 {
+fn opp_has_haze(opp_pokemon: &Pokemon) -> bool {
+    if opp_pokemon.hp <= 0 {
+        return false;
+    }
+    opp_pokemon.moves.into_iter().any(|mv| {
+        !mv.disabled && mv.pp > 0 && matches!(mv.id, Choices::HAZE | Choices::CLEARSMOG)
+    })
+}
+
+fn evaluate_active_boosts_with_haze_scale(
+    side: &Side,
+    opp_side: &Side,
+    pokemon: &Pokemon,
+    haze_scale: f32,
+) -> f32 {
     let opp_active = opp_side.get_active_immutable();
+    let hz = if haze_scale < 1.0 && opp_has_haze(opp_active) {
+        haze_scale
+    } else {
+        1.0
+    };
     let def_scale = if side.defense_boost > 0 && opp_ignores_def_boosts(opp_active, pokemon) {
         0.25
     } else {
         1.0
-    };
+    } * if side.defense_boost > 0 { hz } else { 1.0 };
     let spd_scale = if side.special_defense_boost > 0 && opp_ignores_spd_boosts(opp_active, pokemon) {
         0.25
     } else {
         1.0
+    } * if side.special_defense_boost > 0 { hz } else { 1.0 };
+    let atk_scale = if side.attack_boost > 0 { hz } else { 1.0 };
+    let spa_scale = if side.special_attack_boost > 0 {
+        hz
+    } else {
+        1.0
     };
+    let spe_scale = if side.speed_boost > 0 { hz } else { 1.0 };
 
     let mut score = 0.0;
-    score += get_boost_multiplier(side.attack_boost) * POKEMON_ATTACK_BOOST;
+    score += get_boost_multiplier(side.attack_boost) * POKEMON_ATTACK_BOOST * atk_scale;
     score += get_boost_multiplier(side.defense_boost) * POKEMON_DEFENSE_BOOST * def_scale;
-    score += get_boost_multiplier(side.special_attack_boost) * POKEMON_SPECIAL_ATTACK_BOOST;
+    score += get_boost_multiplier(side.special_attack_boost) * POKEMON_SPECIAL_ATTACK_BOOST * spa_scale;
     score +=
         get_boost_multiplier(side.special_defense_boost) * POKEMON_SPECIAL_DEFENSE_BOOST * spd_scale;
-    score += get_boost_multiplier(side.speed_boost) * POKEMON_SPEED_BOOST;
+    score += get_boost_multiplier(side.speed_boost) * POKEMON_SPEED_BOOST * spe_scale;
 
-    let off_stage = side.attack_boost.max(side.special_attack_boost).max(0) as f32;
-    let spe_stage = side.speed_boost.max(0) as f32;
+    let off_stage = (side.attack_boost.max(side.special_attack_boost).max(0) as f32) * hz;
+    let spe_stage = (side.speed_boost.max(0) as f32) * hz;
     let def_stage = (side.defense_boost.max(0) as f32) * def_scale;
     let spd_stage = (side.special_defense_boost.max(0) as f32) * spd_scale;
     let total_def_stages = def_stage + spd_stage;
@@ -356,6 +479,10 @@ fn evaluate_active_boosts(side: &Side, opp_side: &Side, pokemon: &Pokemon) -> f3
     }
 
     score
+}
+
+fn evaluate_active_boosts(side: &Side, opp_side: &Side, pokemon: &Pokemon) -> f32 {
+    evaluate_active_boosts_with_haze_scale(side, opp_side, pokemon, haze_boost_scale())
 }
 
 fn parse_used_tera_penalty(raw: &str) -> Option<f32> {
@@ -394,10 +521,32 @@ pub fn evaluate_wish_with_weight(side: &Side, wish_weight: f32) -> f32 {
 
     let wish_amount = side.wish.1 as f32;
     let mut best_heal_fraction: f32 = 0.0;
-    for pkmn in side.pokemon.into_iter() {
+    let mut iter = side.pokemon.into_iter();
+    while let Some(pkmn) = iter.next() {
         if pkmn.hp > 0 && pkmn.hp < pkmn.maxhp && pkmn.maxhp > 0 {
             let missing = (pkmn.maxhp - pkmn.hp) as f32;
-            let effective_heal = wish_amount.min(missing);
+            let mut entry_dmg = 0.0;
+            if iter.pokemon_index != side.active_index
+                && pkmn.item != Items::HEAVYDUTYBOOTS
+                && pkmn.ability != Abilities::MAGICGUARD
+            {
+                let sr_frac = if side.side_conditions.stealth_rock > 0 {
+                    type_effectiveness_modifier(&PokemonType::ROCK, pkmn) * 0.125
+                } else {
+                    0.0
+                };
+                let spikes_frac = if pkmn.is_grounded() && side.side_conditions.spikes > 0 {
+                    match side.side_conditions.spikes {
+                        1 => 1.0 / 8.0,
+                        2 => 1.0 / 6.0,
+                        _ => 1.0 / 4.0,
+                    }
+                } else {
+                    0.0
+                };
+                entry_dmg = (sr_frac + spikes_frac) * pkmn.maxhp as f32;
+            }
+            let effective_heal = (wish_amount.min(missing) - entry_dmg).max(0.0);
             let heal_fraction = effective_heal / pkmn.maxhp as f32;
             if heal_fraction > best_heal_fraction {
                 best_heal_fraction = heal_fraction;
@@ -448,15 +597,39 @@ pub fn evaluate_regen_pivot_with_scale(side: &Side, opp_side: &Side, scale: f32)
     scale * POKEMON_HP * (regen_heal / active.maxhp as f32)
 }
 
+pub fn evaluate_regen_cushion_with_scale(side: &Side, opp_side: &Side, cushion: f32) -> f32 {
+    if cushion <= 0.0 || side.force_switch || side.visible_alive_pkmn() <= 1 {
+        return 0.0;
+    }
+    let active = side.get_active_immutable();
+    if active.hp <= 0
+        || active.hp >= active.maxhp
+        || active.maxhp <= 0
+        || active.ability != Abilities::REGENERATOR
+    {
+        return 0.0;
+    }
+    let opp_active = opp_side.get_active_immutable();
+    if (opp_active.hp > 0 && opp_active.ability == Abilities::NEUTRALIZINGGAS)
+        || side.trapped(opp_active)
+    {
+        return 0.0;
+    }
+    let regen_heal = (active.maxhp / 3).min(active.maxhp - active.hp) as f32;
+    cushion * POKEMON_HP * (regen_heal / active.maxhp as f32)
+}
+
 fn evaluate_side(side: &Side, opp_side: &Side) -> f32 {
     let mut score = 0.0;
+    let has_switch = side.visible_alive_pkmn() > 1;
 
     let mut iter = side.pokemon.into_iter();
     let mut used_tera = false;
     while let Some(pkmn) = iter.next() {
         if pkmn.hp > 0 {
-            score += evaluate_pokemon(pkmn);
-            score += evaluate_hazards(pkmn, side);
+            let mon_score =
+                (evaluate_pokemon(pkmn, has_switch) + evaluate_hazards(pkmn, side)).max(POKEMON_ALIVE);
+            score += mon_score;
             if iter.pokemon_index == side.active_index {
                 if side
                     .volatile_statuses
@@ -502,6 +675,7 @@ fn evaluate_side(side: &Side, opp_side: &Side) -> f32 {
     score += side.side_conditions.healing_wish as f32 * HEALING_WISH;
     score += evaluate_wish(side);
     score += evaluate_regen_pivot_with_scale(side, opp_side, regen_pivot_eval_scale());
+    score += evaluate_regen_cushion_with_scale(side, opp_side, regen_cushion_scale());
 
     score
 }
@@ -669,5 +843,134 @@ mod wish_weight_tests {
         assert_eq!(parse_used_tera_penalty("NaN"), None);
         assert_eq!(parse_used_tera_penalty("inf"), None);
         assert_eq!(parse_used_tera_penalty("abc"), None);
+    }
+
+    #[test]
+    fn hazards_cannot_push_living_mon_below_alive_floor() {
+        let mut side = Side::default();
+        let opp = Side::default();
+        side.side_conditions.stealth_rock = 1;
+        side.side_conditions.spikes = 3;
+        side.side_conditions.toxic_spikes = 2;
+        let p = side.get_active();
+        p.maxhp = 404;
+        p.hp = 102;
+        p.item = Items::NONE;
+        p.types = (PokemonType::ROCK, PokemonType::TYPELESS);
+        p.moves[&crate::state::PokemonMoveIndex::M0].id = Choices::RECOVER;
+        p.moves[&crate::state::PokemonMoveIndex::M0].pp = 0;
+
+        let got = evaluate_side(&side, &opp);
+        assert!(
+            got >= POKEMON_ALIVE,
+            "expected living mon with SR+3 Spikes+2 TSpikes >= {}, got {}",
+            POKEMON_ALIVE,
+            got
+        );
+    }
+
+    #[test]
+    fn natural_cure_seismic_toss_and_salt_cure_ability_fixes() {
+        let mut blissey = Pokemon::default();
+        blissey.ability = Abilities::NATURALCURE;
+        blissey.moves[&crate::state::PokemonMoveIndex::M0].id = Choices::SEISMICTOSS;
+        blissey.moves[&crate::state::PokemonMoveIndex::M0].choice =
+            crate::choices::MOVES.get(&Choices::SEISMICTOSS).unwrap().clone();
+        assert_eq!(evaluate_burned(&blissey), 0.0);
+
+        blissey.status = PokemonStatus::TOXIC;
+        let with_switch = evaluate_pokemon(&blissey, true);
+        let no_switch = evaluate_pokemon(&blissey, false);
+        assert!(
+            with_switch > no_switch,
+            "expected Natural Cure Toxic penalty to be discounted with switch ({} vs {})",
+            with_switch,
+            no_switch
+        );
+
+        let mut gliscor = Pokemon::default();
+        gliscor.ability = Abilities::POISONHEAL;
+        gliscor.status = PokemonStatus::TOXIC;
+        assert_eq!(evaluate_salt_cure(&gliscor), SALT_CURE * 0.25);
+
+        let mut mg = Pokemon::default();
+        mg.ability = Abilities::MAGICGUARD;
+        assert_eq!(evaluate_salt_cure(&mg), 0.0);
+    }
+
+    #[test]
+    fn wish_discounts_entry_hazards_on_non_boots_bench() {
+        let mut side = Side::default();
+        side.wish = (1, 267);
+        side.side_conditions.stealth_rock = 1;
+        side.side_conditions.spikes = 3;
+        side.get_active().maxhp = 534;
+        side.get_active().hp = 534;
+
+        let bench = &mut side.pokemon[crate::state::PokemonIndex::P1];
+        bench.maxhp = 355;
+        bench.hp = 168;
+        bench.types = (PokemonType::STEEL, PokemonType::TYPELESS);
+        bench.item = Items::NONE;
+        let non_boots = evaluate_wish_with_weight(&side, 5.0);
+
+        side.pokemon[crate::state::PokemonIndex::P1].item = Items::HEAVYDUTYBOOTS;
+        let boots = evaluate_wish_with_weight(&side, 5.0);
+        assert!(
+            boots > non_boots,
+            "expected Boots bench Wish ({}) > non-Boots SR+3Spikes bench Wish ({})",
+            boots,
+            non_boots
+        );
+    }
+
+    #[test]
+    fn concave_move_pp_asset_and_regen_haze_hooks() {
+        let mut p = Pokemon::default();
+        p.moves[&crate::state::PokemonMoveIndex::M0].id = Choices::RECOVER;
+        p.moves[&crate::state::PokemonMoveIndex::M0].pp = 8;
+        p.moves[&crate::state::PokemonMoveIndex::M1].id = Choices::WATERFALL;
+        p.moves[&crate::state::PokemonMoveIndex::M1].pp = 24;
+        let base = evaluate_move_pp_with_scale(&p, 1.0);
+
+        p.moves[&crate::state::PokemonMoveIndex::M1].pp = 23;
+        let drop_high = base - evaluate_move_pp_with_scale(&p, 1.0);
+        p.moves[&crate::state::PokemonMoveIndex::M1].pp = 2;
+        let at_2 = evaluate_move_pp_with_scale(&p, 1.0);
+        p.moves[&crate::state::PokemonMoveIndex::M1].pp = 1;
+        let drop_2_to_1 = at_2 - evaluate_move_pp_with_scale(&p, 1.0);
+        p.moves[&crate::state::PokemonMoveIndex::M1].pp = 0;
+        let drop_1_to_0 = at_2 - drop_2_to_1 - evaluate_move_pp_with_scale(&p, 1.0);
+        assert!(drop_high < drop_2_to_1 && drop_2_to_1 < drop_1_to_0);
+
+        // Recovery PP drop > non-recovery PP drop
+        p.moves[&crate::state::PokemonMoveIndex::M1].pp = 24;
+        let rec_8 = evaluate_move_pp_with_scale(&p, 1.0);
+        p.moves[&crate::state::PokemonMoveIndex::M0].pp = 7;
+        let rec_drop = rec_8 - evaluate_move_pp_with_scale(&p, 1.0);
+        assert!(rec_drop > drop_high);
+
+        // Regenerator cushion
+        let mut side = Side::default();
+        let opp = Side::default();
+        side.get_active().ability = Abilities::REGENERATOR;
+        side.get_active().maxhp = 300;
+        side.get_active().hp = 200;
+        side.pokemon[crate::state::PokemonIndex::P1].hp = 100;
+        assert!(evaluate_regen_cushion_with_scale(&side, &opp, 0.5) > 0.0);
+        assert_eq!(evaluate_regen_cushion_with_scale(&side, &opp, 0.0), 0.0);
+
+        // Haze boost discount
+        let mut h_side = Side::default();
+        let mut h_opp = Side::default();
+        h_side.attack_boost = 1;
+        h_side.defense_boost = 1;
+        h_side.speed_boost = -1;
+        h_opp.get_active().hp = 400;
+        h_opp.get_active().moves[&crate::state::PokemonMoveIndex::M0].id = Choices::HAZE;
+        h_opp.get_active().moves[&crate::state::PokemonMoveIndex::M0].pp = 48;
+        let full = evaluate_active_boosts_with_haze_scale(&h_side, &h_opp, h_side.get_active_immutable(), 1.0);
+        let disc = evaluate_active_boosts_with_haze_scale(&h_side, &h_opp, h_side.get_active_immutable(), 0.35);
+        assert!(disc < full, "expected haze discount ({}) < full ({})", disc, full);
     }
 }

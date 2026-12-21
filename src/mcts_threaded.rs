@@ -66,8 +66,8 @@ impl MoveNode {
             return f32::INFINITY;
         }
         let average_score = self.total_score_f32() / visits as f32;
-        let exploration = 2.0 * (parent_visits as f32).ln().max(0.0) / visits as f32;
-        average_score + exploration.sqrt()
+        let c = crate::mcts::ucb_exploration_c();
+        average_score + c * ((parent_visits as f32).ln().max(0.0) / visits as f32).sqrt()
     }
 }
 
@@ -287,7 +287,12 @@ impl Node {
     fn rollout(&self, state: &State, root_eval: f32) -> f32 {
         let battle_is_over = state.battle_is_over();
         if battle_is_over == 0.0 {
-            sigmoid(evaluate(state) - root_eval)
+            let blended = crate::mcts::blend_rollout_eval(
+                evaluate(state),
+                root_eval,
+                crate::mcts::eval_abs_weight(),
+            );
+            sigmoid(blended)
         } else if battle_is_over == -1.0 {
             0.0
         } else {
