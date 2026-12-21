@@ -733,6 +733,20 @@ pub fn choice_after_damage_hit(
             .insert(PokemonVolatileStatus::TRUANT);
     }
     match choice.move_id {
+        Choices::STRUGGLE => {
+            let attacker_active = attacking_side.get_active();
+            let recoil = cmp::max(1, (attacker_active.maxhp + 2) / 4);
+            let damage_amount = cmp::min(recoil, attacker_active.hp);
+            if damage_amount > 0 {
+                instructions
+                    .instruction_list
+                    .push(Instruction::Damage(DamageInstruction {
+                        side_ref: *attacking_side_ref,
+                        damage_amount,
+                    }));
+                attacker_active.hp -= damage_amount;
+            }
+        }
         Choices::FINALGAMBIT => {
             let attacker_active = attacking_side.get_active();
             instructions

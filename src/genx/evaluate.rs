@@ -661,17 +661,20 @@ fn walled_by_active_immunity(attacker: &Pokemon, defender: &Pokemon) -> bool {
     if defender.hp <= 0 {
         return false;
     }
-    let mut has_usable_damaging = false;
+    let mut has_any_damaging = false;
     for mv in attacker.moves.into_iter() {
-        if mv.choice.category == MoveCategory::Status || mv.disabled || mv.pp <= 0 {
+        if mv.id == Choices::NONE {
+            return false;
+        }
+        if mv.choice.category == MoveCategory::Status {
             continue;
         }
-        has_usable_damaging = true;
-        if move_hits_defender(attacker, defender, mv) {
+        has_any_damaging = true;
+        if !mv.disabled && mv.pp > 0 && move_hits_defender(attacker, defender, mv) {
             return false;
         }
     }
-    has_usable_damaging
+    has_any_damaging
 }
 
 fn attacking_category_usage(pokemon: &Pokemon, side: &Side) -> (bool, bool) {

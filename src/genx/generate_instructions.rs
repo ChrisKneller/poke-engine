@@ -2157,6 +2157,7 @@ pub fn generate_instructions_from_move(
     if side
         .volatile_statuses
         .contains(&PokemonVolatileStatus::ENCORE)
+        && choice.move_id != Choices::STRUGGLE
     {
         match side.last_used_move {
             LastUsedMove::Move(last_used_move) => {
@@ -2315,7 +2316,7 @@ pub fn generate_instructions_from_move(
         return;
     }
 
-    if state.use_last_used_move {
+    if state.use_last_used_move && choice.move_id != Choices::STRUGGLE {
         set_last_used_move_as_move(
             state.get_side(&attacking_side),
             choice.move_index,
@@ -2333,26 +2334,28 @@ pub fn generate_instructions_from_move(
     // most of the time pp decrement doesn't matter and just adds another instruction
     // so we only decrement pp if the move is at 10 or less pp since that is when it starts
     // to matter
-    let (attacker_side, defender_side) = state.get_both_sides(&attacking_side);
-    let active = attacker_side.get_active();
-    let cur_pp = active.moves[&choice.move_index].pp;
-    if cur_pp > 0 && (cur_pp < 10 || crate::engine::evaluate::pp_eval_scale() > 0.0) {
-        let pp_decrement_amount = (if choice.target == MoveTarget::Opponent
-            && defender_side.get_active_immutable().ability == Abilities::PRESSURE
-        {
-            2
-        } else {
-            1
-        })
-        .min(cur_pp);
-        incoming_instructions
-            .instruction_list
-            .push(Instruction::DecrementPP(DecrementPPInstruction {
-                side_ref: attacking_side,
-                move_index: choice.move_index,
-                amount: pp_decrement_amount,
-            }));
-        active.moves[&choice.move_index].pp -= pp_decrement_amount;
+    if choice.move_id != Choices::STRUGGLE {
+        let (attacker_side, defender_side) = state.get_both_sides(&attacking_side);
+        let active = attacker_side.get_active();
+        let cur_pp = active.moves[&choice.move_index].pp;
+        if cur_pp > 0 && (cur_pp < 10 || crate::engine::evaluate::pp_eval_scale() > 0.0) {
+            let pp_decrement_amount = (if choice.target == MoveTarget::Opponent
+                && defender_side.get_active_immutable().ability == Abilities::PRESSURE
+            {
+                2
+            } else {
+                1
+            })
+            .min(cur_pp);
+            incoming_instructions
+                .instruction_list
+                .push(Instruction::DecrementPP(DecrementPPInstruction {
+                    side_ref: attacking_side,
+                    move_index: choice.move_index,
+                    amount: pp_decrement_amount,
+                }));
+            active.moves[&choice.move_index].pp -= pp_decrement_amount;
+        }
     }
 
     if !choice.sleep_talk_move {
@@ -4282,6 +4285,9 @@ pub fn generate_instructions_from_move_pair(
         MoveChoice::TeamPreview(_, _, _) => {
             panic!("Team preview should not be handled in generate_instructions_from_move_pair");
         }
+        MoveChoice::Struggle => {
+            side_one_choice = MOVES.get(&Choices::STRUGGLE).unwrap().clone();
+        }
         MoveChoice::None => {
             side_one_choice = Choice::default();
         }
@@ -4316,6 +4322,9 @@ pub fn generate_instructions_from_move_pair(
         }
         MoveChoice::TeamPreview(_, _, _) => {
             panic!("Team preview should not be handled in generate_instructions_from_move_pair");
+        }
+        MoveChoice::Struggle => {
+            side_two_choice = MOVES.get(&Choices::STRUGGLE).unwrap().clone();
         }
         MoveChoice::None => {
             side_two_choice = Choice::default();

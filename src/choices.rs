@@ -16377,7 +16377,11 @@ pub static MOVES: LazyLock<HashMap<Choices, Choice>> = LazyLock::new(|| {
             move_id: Choices::STRUGGLE,
             base_power: 50.0,
             category: MoveCategory::Physical,
-            move_type: PokemonType::NORMAL,
+            move_type: if cfg!(any(feature = "gen1", feature = "gen2", feature = "gen3")) {
+                PokemonType::NORMAL
+            } else {
+                PokemonType::TYPELESS
+            },
             flags: Flags {
                 contact: true,
                 protect: true,

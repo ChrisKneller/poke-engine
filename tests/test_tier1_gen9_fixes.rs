@@ -970,10 +970,16 @@ fn test_walled_by_active_immunity_zeroes_positive_boost_eval() {
     mb_boosted.side_one.defense_boost = 6;
     assert!(evaluate(&mb_boosted) - evaluate(&mb_base) > 250.0);
 
-    // 5. Mono-Fire vs Flash Fire -> 0.0
+    // 5. Mono-Fire vs Flash Fire -> 0.0 (all 4 slots known, only Flare Blitz attacks)
     let mut ff_base = State::default();
     ff_base.side_one.get_active().moves.m0 =
         make_move(Choices::FLAREBLITZ, PokemonType::FIRE, MoveCategory::Physical, 24);
+    ff_base.side_one.get_active().moves.m1 =
+        make_move(Choices::PROTECT, PokemonType::NORMAL, MoveCategory::Status, 16);
+    ff_base.side_one.get_active().moves.m2 =
+        make_move(Choices::WILLOWISP, PokemonType::FIRE, MoveCategory::Status, 24);
+    ff_base.side_one.get_active().moves.m3 =
+        make_move(Choices::MORNINGSUN, PokemonType::NORMAL, MoveCategory::Status, 8);
     ff_base.side_two.get_active().ability = Abilities::FLASHFIRE;
     let mut ff_boosted = ff_base.clone();
     ff_boosted.side_one.attack_boost = 4;
@@ -983,6 +989,12 @@ fn test_walled_by_active_immunity_zeroes_positive_boost_eval() {
     let mut lev_base = State::default();
     lev_base.side_one.get_active().moves.m0 =
         make_move(Choices::EARTHQUAKE, PokemonType::GROUND, MoveCategory::Physical, 16);
+    lev_base.side_one.get_active().moves.m1 =
+        make_move(Choices::PROTECT, PokemonType::NORMAL, MoveCategory::Status, 16);
+    lev_base.side_one.get_active().moves.m2 =
+        make_move(Choices::ROOST, PokemonType::FLYING, MoveCategory::Status, 8);
+    lev_base.side_one.get_active().moves.m3 =
+        make_move(Choices::DRAGONDANCE, PokemonType::DRAGON, MoveCategory::Status, 32);
     lev_base.side_two.get_active().ability = Abilities::LEVITATE;
     let mut lev_boosted = lev_base.clone();
     lev_boosted.side_one.attack_boost = 4;
@@ -998,6 +1010,12 @@ fn test_walled_by_active_immunity_zeroes_positive_boost_eval() {
     let mut ghost_base = State::default();
     ghost_base.side_one.get_active().moves.m0 =
         make_move(Choices::EXTREMESPEED, PokemonType::NORMAL, MoveCategory::Physical, 8);
+    ghost_base.side_one.get_active().moves.m1 =
+        make_move(Choices::PROTECT, PokemonType::NORMAL, MoveCategory::Status, 16);
+    ghost_base.side_one.get_active().moves.m2 =
+        make_move(Choices::ROOST, PokemonType::FLYING, MoveCategory::Status, 8);
+    ghost_base.side_one.get_active().moves.m3 =
+        make_move(Choices::DRAGONDANCE, PokemonType::DRAGON, MoveCategory::Status, 32);
     ghost_base.side_two.get_active().types = (PokemonType::GHOST, PokemonType::TYPELESS);
     let mut ghost_boosted = ghost_base.clone();
     ghost_boosted.side_one.attack_boost = 4;
@@ -1007,4 +1025,215 @@ fn test_walled_by_active_immunity_zeroes_positive_boost_eval() {
     let mut scrappy_boosted = ghost_base.clone();
     scrappy_boosted.side_one.attack_boost = 4;
     assert!(evaluate(&scrappy_boosted) - evaluate(&ghost_base) > 100.0);
+}
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_walled_by_active_immunity_stays_walled_at_zero_pp() {
+    use poke_engine::choices::{Choice, MoveCategory};
+    use poke_engine::engine::abilities::Abilities;
+    use poke_engine::state::{Move, Pokemon, PokemonType};
+
+    let make_move = |id: Choices, move_type: PokemonType, category: MoveCategory, pp: i8| {
+        let mut mv = Move::default();
+        mv.id = id;
+        mv.pp = pp;
+        mv.choice = Choice {
+            move_type,
+            category,
+            ..Default::default()
+        };
+        mv
+    };
+
+    let make_dozo = |wf_pp: i8| {
+        let mut p = Pokemon::default();
+        p.ability = Abilities::UNAWARE;
+        p.types = (PokemonType::WATER, PokemonType::TYPELESS);
+        p.hp = 190;
+        p.maxhp = 504;
+        p.moves.m0 = make_move(Choices::WATERFALL, PokemonType::WATER, MoveCategory::Physical, wf_pp);
+        p.moves.m1 = make_move(Choices::CURSE, PokemonType::GHOST, MoveCategory::Status, 6);
+        p.moves.m2 = make_move(Choices::REST, PokemonType::PSYCHIC, MoveCategory::Status, 0);
+        p.moves.m2.disabled = true;
+        p.moves.m3 = make_move(Choices::SLEEPTALK, PokemonType::NORMAL, MoveCategory::Status, 6);
+        p
+    };
+
+    for wf_pp in [7_i8, 1_i8, 0_i8] {
+        let mut base = State::default();
+        base.side_one.pokemon[PokemonIndex::P0] = make_dozo(wf_pp);
+        base.side_two.get_active().ability = Abilities::WATERABSORB;
+        base.side_two.get_active().types = (PokemonType::WATER, PokemonType::FIGHTING);
+        base.side_two.get_active().hp = 321;
+        base.side_two.get_active().maxhp = 321;
+
+        let mut boosted = base.clone();
+        boosted.side_one.attack_boost = 2;
+        boosted.side_one.defense_boost = 2;
+        assert_eq!(
+            evaluate(&boosted) - evaluate(&base),
+            0.0,
+            "Dondozo boost delta must stay 0.0 when Waterfall has pp={wf_pp} vs Water Absorb"
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_struggle_when_all_moves_zero_pp_and_recoil_vs_water_absorb() {
+    use poke_engine::choices::MOVES;
+    use poke_engine::engine::abilities::Abilities;
+    use poke_engine::engine::generate_instructions::generate_instructions_from_move_pair;
+    use poke_engine::engine::state::MoveChoice;
+    use poke_engine::mcts::perform_mcts;
+    use poke_engine::pokemon::PokemonName;
+    use poke_engine::state::{Move, Pokemon, PokemonType};
+    use std::time::Duration;
+
+    let make_mv = |id: Choices, pp: i8, disabled: bool| Move {
+        id,
+        pp,
+        disabled,
+        choice: MOVES.get(&id).unwrap().clone(),
+    };
+
+    // 1. All 4 moves at 0 PP -> offers MoveChoice::Struggle (both 1v1 and with bench alive)
+    let mut poli = Pokemon::default();
+    poli.id = PokemonName::POLIWRATH;
+    poli.types = (PokemonType::WATER, PokemonType::FIGHTING);
+    poli.ability = Abilities::WATERABSORB;
+    poli.hp = 321;
+    poli.maxhp = 321;
+    poli.attack = 317;
+    poli.defense = 226;
+    poli.special_attack = 158;
+    poli.special_defense = 217;
+    poli.speed = 239;
+    poli.moves.m0 = make_mv(Choices::BULKUP, 0, false);
+    poli.moves.m1 = make_mv(Choices::DRAINPUNCH, 0, false);
+    poli.moves.m2 = make_mv(Choices::KNOCKOFF, 0, false);
+    poli.moves.m3 = make_mv(Choices::LIQUIDATION, 0, false);
+
+    let mut ghost = Pokemon::default();
+    ghost.types = (PokemonType::GHOST, PokemonType::TYPELESS);
+    ghost.hp = 300;
+    ghost.maxhp = 300;
+    ghost.defense = 200;
+    ghost.speed = 100;
+    ghost.moves.m0 = make_mv(Choices::SHADOWBALL, 10, false);
+
+    let mut st = State::default();
+    st.side_one.pokemon[PokemonIndex::P0] = poli.clone();
+    st.side_two.pokemon[PokemonIndex::P0] = ghost.clone();
+    let (s1_opts, _) = st.get_all_options();
+    assert!(s1_opts.contains(&MoveChoice::Struggle), "got {:?}", s1_opts);
+    assert!(!s1_opts.contains(&MoveChoice::None), "got {:?}", s1_opts);
+
+    // With healthy bench mon alive, Struggle is offered alongside Switch
+    let mut bench = Pokemon::default();
+    bench.hp = 200;
+    bench.maxhp = 200;
+    st.side_one.pokemon[PokemonIndex::P1] = bench;
+    let (s1_opts_bench, _) = st.get_all_options();
+    assert!(s1_opts_bench.contains(&MoveChoice::Struggle));
+    assert!(s1_opts_bench.contains(&MoveChoice::Switch(PokemonIndex::P1)));
+
+    // 2. Struggle hits Ghost (typeless 1x), deals round(maxhp/4) recoil even with Magic Guard, and keeps m0.pp == 0
+    let mut mg_st = State::default();
+    let mut mg_poli = poli.clone();
+    mg_poli.ability = Abilities::MAGICGUARD;
+    mg_st.side_one.pokemon[PokemonIndex::P0] = mg_poli;
+    mg_st.side_two.pokemon[PokemonIndex::P0] = ghost;
+    let ins_vec = generate_instructions_from_move_pair(
+        &mut mg_st,
+        &MoveChoice::Struggle,
+        &MoveChoice::None,
+        false,
+    );
+    let mut hit_ghost = false;
+    let mut took_recoil = false;
+    for si in &ins_vec {
+        let mut s = mg_st.clone();
+        s.apply_instructions(&si.instruction_list);
+        if s.side_two.get_active_immutable().hp < 300 {
+            hit_ghost = true;
+        }
+        let dmg_self = 321 - s.side_one.get_active_immutable().hp;
+        if dmg_self == (321 + 2) / 4 {
+            took_recoil = true;
+        }
+        assert_eq!(s.side_one.get_active_immutable().moves.m0.pp, 0);
+    }
+    assert!(hit_ghost, "Gen 9 Struggle must be typeless and hit Ghost");
+    assert!(took_recoil, "Gen 9 Struggle must deal round(maxhp/4) recoil bypassing Magic Guard");
+
+    // 3. Exact 2732539766 T137 1v1 repro: Dondozo must NOT pick Waterfall top-1
+    let mut dozo = Pokemon::default();
+    dozo.id = PokemonName::DONDOZO;
+    dozo.types = (PokemonType::WATER, PokemonType::TYPELESS);
+    dozo.ability = Abilities::UNAWARE;
+    dozo.hp = 190;
+    dozo.maxhp = 504;
+    dozo.attack = 236;
+    dozo.defense = 361;
+    dozo.special_attack = 149;
+    dozo.special_defense = 167;
+    dozo.speed = 106;
+    dozo.tera_type = PokemonType::STEEL;
+    dozo.moves.m0 = make_mv(Choices::WATERFALL, 7, false);
+    dozo.moves.m1 = make_mv(Choices::CURSE, 6, false);
+    dozo.moves.m2 = make_mv(Choices::REST, 0, true);
+    dozo.moves.m3 = make_mv(Choices::SLEEPTALK, 6, false);
+
+    let mut dirge_dead = Pokemon::default();
+    dirge_dead.id = PokemonName::SKELEDIRGE;
+    dirge_dead.hp = 0;
+    dirge_dead.maxhp = 411;
+    dirge_dead.tera_type = PokemonType::FAIRY;
+    dirge_dead.terastallized = true;
+
+    let mut t137 = State::default();
+    for idx in [
+        PokemonIndex::P0,
+        PokemonIndex::P1,
+        PokemonIndex::P2,
+        PokemonIndex::P3,
+        PokemonIndex::P4,
+        PokemonIndex::P5,
+    ] {
+        t137.side_one.pokemon[idx].hp = 0;
+        t137.side_two.pokemon[idx].hp = 0;
+    }
+    t137.side_one.pokemon[PokemonIndex::P0] = dozo;
+    t137.side_one.pokemon[PokemonIndex::P1] = dirge_dead;
+    t137.side_one.attack_boost = 2;
+    t137.side_one.defense_boost = 2;
+    t137.side_one.speed_boost = -2;
+    t137.side_two.pokemon[PokemonIndex::P0] = poli;
+    let (t137_s1, t137_s2) = t137.get_all_options();
+    let res = perform_mcts(&mut t137, t137_s1, t137_s2, Duration::from_millis(250), 0);
+    let summary: Vec<(String, u32, f32)> = res
+        .s1
+        .iter()
+        .map(|o| {
+            (
+                o.move_choice.to_string(&t137.side_one),
+                o.visits,
+                o.total_score / (o.visits.max(1) as f32),
+            )
+        })
+        .collect();
+    println!("T137 MCTS (fixed): {:?}", summary);
+    let top = res
+        .s1
+        .iter()
+        .max_by_key(|o| o.visits)
+        .expect("MCTS returned options");
+    let top_name = top.move_choice.to_string(&t137.side_one);
+    assert_ne!(
+        top_name, "waterfall",
+        "Dondozo must not spam Waterfall into Water Absorb Struggle Poliwrath: {:?}",
+        summary
+    );
 }

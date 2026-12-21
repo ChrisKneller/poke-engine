@@ -56,6 +56,7 @@ pub enum MoveChoice {
     Move(PokemonMoveIndex),
     Switch(PokemonIndex),
     TeamPreview(PokemonIndex, PokemonIndex, PokemonIndex), // lead, second, third
+    Struggle,
     None,
 }
 
@@ -77,6 +78,7 @@ impl MoveChoice {
                 side.pokemon[*lead].id, side.pokemon[*second].id, side.pokemon[*third].id
             )
             .to_lowercase(),
+            MoveChoice::Struggle => "struggle".to_string(),
             MoveChoice::None => "No Move".to_string(),
         }
     }
@@ -149,6 +151,9 @@ impl MoveChoice {
                 if format!("{:?}", mv.id).to_lowercase() == move_name {
                     return Some(MoveChoice::Move(move_iter.pokemon_move_index));
                 }
+            }
+            if move_name == "struggle" {
+                return Some(MoveChoice::Struggle);
             }
         }
 
@@ -498,8 +503,13 @@ impl Pokemon {
         can_tera: bool,
         side_can_mega: bool,
     ) {
+        let start_len = vec.len();
+        let mut has_real_move = false;
         let mut iter = self.moves.into_iter();
         while let Some(p) = iter.next() {
+            if p.id != Choices::NONE {
+                has_real_move = true;
+            }
             if !p.disabled && p.pp > 0 {
                 match last_used_move {
                     LastUsedMove::Move(last_used_move) => {
@@ -531,6 +541,9 @@ impl Pokemon {
                     vec.push(MoveChoice::MoveMega(iter.pokemon_move_index));
                 }
             }
+        }
+        if vec.len() == start_len && has_real_move {
+            vec.push(MoveChoice::Struggle);
         }
     }
 
@@ -1200,6 +1213,7 @@ impl State {
         if self.side_one.force_trapped {
             s1_options.retain(|x| match x {
                 MoveChoice::Move(_) | MoveChoice::MoveTera(_) | MoveChoice::MoveMega(_) => true,
+                MoveChoice::Struggle => true,
                 MoveChoice::Switch(_) => false,
                 MoveChoice::TeamPreview(_, _, _) => false,
                 MoveChoice::None => true,
@@ -1228,6 +1242,7 @@ impl State {
         if self.side_two.force_trapped {
             s2_options.retain(|x| match x {
                 MoveChoice::Move(_) | MoveChoice::MoveTera(_) | MoveChoice::MoveMega(_) => true,
+                MoveChoice::Struggle => true,
                 MoveChoice::Switch(_) => false,
                 MoveChoice::TeamPreview(_, _, _) => false,
                 MoveChoice::None => true,
