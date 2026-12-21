@@ -895,3 +895,108 @@ fn test_wish_credit_in_evaluate_side() {
         s2_delta
     );
 }
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_walled_by_active_immunity_zeroes_positive_boost_eval() {
+    use poke_engine::choices::{Choice, MoveCategory};
+    use poke_engine::engine::abilities::Abilities;
+    use poke_engine::state::{Move, Pokemon, PokemonType};
+
+    let make_move = |id: Choices, move_type: PokemonType, category: MoveCategory, pp: i8| {
+        let mut mv = Move::default();
+        mv.id = id;
+        mv.pp = pp;
+        mv.choice = Choice {
+            move_type,
+            category,
+            ..Default::default()
+        };
+        mv
+    };
+
+    let make_dondozo = |ability: Abilities| {
+        let mut p = Pokemon::default();
+        p.ability = ability;
+        p.types = (PokemonType::WATER, PokemonType::TYPELESS);
+        p.hp = 504;
+        p.maxhp = 504;
+        p.moves.m0 = make_move(Choices::WATERFALL, PokemonType::WATER, MoveCategory::Physical, 24);
+        p.moves.m1 = make_move(Choices::CURSE, PokemonType::GHOST, MoveCategory::Status, 16);
+        p.moves.m2 = make_move(Choices::REST, PokemonType::PSYCHIC, MoveCategory::Status, 8);
+        p.moves.m3 = make_move(Choices::SLEEPTALK, PokemonType::NORMAL, MoveCategory::Status, 16);
+        p
+    };
+
+    // 1. +6/+6 Dondozo vs Water Absorb Clodsire gets 0.0 boost credit
+    let mut base = State::default();
+    base.side_one.pokemon[PokemonIndex::P0] = make_dondozo(Abilities::UNAWARE);
+    base.side_two.get_active().ability = Abilities::WATERABSORB;
+    base.side_two.get_active().types = (PokemonType::POISON, PokemonType::GROUND);
+    base.side_two.get_active().hp = 464;
+    base.side_two.get_active().maxhp = 464;
+
+    let mut boosted = base.clone();
+    boosted.side_one.attack_boost = 6;
+    boosted.side_one.defense_boost = 6;
+    assert_eq!(evaluate(&boosted) - evaluate(&base), 0.0);
+
+    // 2. Negative stat drops are NOT zeroed out when walled
+    let mut dropped = base.clone();
+    dropped.side_one.defense_boost = -2;
+    assert!(evaluate(&dropped) < evaluate(&base));
+
+    // 3. Same +6/+6 Dondozo vs Unaware Clodsire keeps full positive boost credit
+    let mut unaware_base = base.clone();
+    unaware_base.side_two.get_active().ability = Abilities::UNAWARE;
+    let mut unaware_boosted = unaware_base.clone();
+    unaware_boosted.side_one.attack_boost = 6;
+    unaware_boosted.side_one.defense_boost = 6;
+    assert!(evaluate(&unaware_boosted) - evaluate(&unaware_base) > 250.0);
+
+    // 4. Mold Breaker bypasses Water Absorb
+    let mut mb_base = base.clone();
+    mb_base.side_one.get_active().ability = Abilities::MOLDBREAKER;
+    let mut mb_boosted = mb_base.clone();
+    mb_boosted.side_one.attack_boost = 6;
+    mb_boosted.side_one.defense_boost = 6;
+    assert!(evaluate(&mb_boosted) - evaluate(&mb_base) > 250.0);
+
+    // 5. Mono-Fire vs Flash Fire -> 0.0
+    let mut ff_base = State::default();
+    ff_base.side_one.get_active().moves.m0 =
+        make_move(Choices::FLAREBLITZ, PokemonType::FIRE, MoveCategory::Physical, 24);
+    ff_base.side_two.get_active().ability = Abilities::FLASHFIRE;
+    let mut ff_boosted = ff_base.clone();
+    ff_boosted.side_one.attack_boost = 4;
+    assert_eq!(evaluate(&ff_boosted) - evaluate(&ff_base), 0.0);
+
+    // 6. Mono-Ground vs Levitate -> 0.0; adding Ice Spinner restores credit
+    let mut lev_base = State::default();
+    lev_base.side_one.get_active().moves.m0 =
+        make_move(Choices::EARTHQUAKE, PokemonType::GROUND, MoveCategory::Physical, 16);
+    lev_base.side_two.get_active().ability = Abilities::LEVITATE;
+    let mut lev_boosted = lev_base.clone();
+    lev_boosted.side_one.attack_boost = 4;
+    assert_eq!(evaluate(&lev_boosted) - evaluate(&lev_base), 0.0);
+
+    lev_base.side_one.get_active().moves.m1 =
+        make_move(Choices::ICESPINNER, PokemonType::ICE, MoveCategory::Physical, 16);
+    let mut lev_cov_boosted = lev_base.clone();
+    lev_cov_boosted.side_one.attack_boost = 4;
+    assert!(evaluate(&lev_cov_boosted) - evaluate(&lev_base) > 100.0);
+
+    // 7. Mono-Normal vs Ghost -> 0.0; Scrappy restores credit
+    let mut ghost_base = State::default();
+    ghost_base.side_one.get_active().moves.m0 =
+        make_move(Choices::EXTREMESPEED, PokemonType::NORMAL, MoveCategory::Physical, 8);
+    ghost_base.side_two.get_active().types = (PokemonType::GHOST, PokemonType::TYPELESS);
+    let mut ghost_boosted = ghost_base.clone();
+    ghost_boosted.side_one.attack_boost = 4;
+    assert_eq!(evaluate(&ghost_boosted) - evaluate(&ghost_base), 0.0);
+
+    ghost_base.side_one.get_active().ability = Abilities::SCRAPPY;
+    let mut scrappy_boosted = ghost_base.clone();
+    scrappy_boosted.side_one.attack_boost = 4;
+    assert!(evaluate(&scrappy_boosted) - evaluate(&ghost_base) > 100.0);
+}

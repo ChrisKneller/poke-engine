@@ -408,6 +408,67 @@ fn opp_has_haze(opp_pokemon: &Pokemon) -> bool {
     })
 }
 
+fn walled_by_active_immunity(attacker: &Pokemon, defender: &Pokemon) -> bool {
+    if defender.hp <= 0 {
+        return false;
+    }
+    let gas_active = attacker.ability == Abilities::NEUTRALIZINGGAS
+        || defender.ability == Abilities::NEUTRALIZINGGAS;
+    let attacker_ignores_ability = matches!(
+        attacker.ability,
+        Abilities::MOLDBREAKER | Abilities::TERAVOLT | Abilities::TURBOBLAZE
+    );
+    let mut has_usable_damaging = false;
+    for mv in attacker.moves.into_iter() {
+        if mv.choice.category == MoveCategory::Status || mv.disabled || mv.pp <= 0 {
+            continue;
+        }
+        has_usable_damaging = true;
+        let move_type = if mv.id == Choices::TERABLAST && attacker.terastallized {
+            attacker.tera_type
+        } else {
+            mv.choice.move_type
+        };
+        let eff = type_effectiveness_modifier(&move_type, defender);
+        let scrappy_bypass = !gas_active
+            && matches!(attacker.ability, Abilities::SCRAPPY | Abilities::MINDSEYE)
+            && matches!(move_type, PokemonType::NORMAL | PokemonType::FIGHTING)
+            && defender.has_type(&PokemonType::GHOST);
+        if eff == 0.0 && !scrappy_bypass {
+            continue;
+        }
+        let move_ignores_ability = matches!(
+            mv.id,
+            Choices::SUNSTEELSTRIKE | Choices::PHOTONGEYSER | Choices::MOONGEISTBEAM
+        );
+        let check_def_ability = !gas_active && !attacker_ignores_ability && !move_ignores_ability;
+        if check_def_ability {
+            let ability_immune = match defender.ability {
+                Abilities::WATERABSORB | Abilities::STORMDRAIN | Abilities::DRYSKIN => {
+                    move_type == PokemonType::WATER
+                }
+                Abilities::VOLTABSORB | Abilities::LIGHTNINGROD | Abilities::MOTORDRIVE => {
+                    move_type == PokemonType::ELECTRIC
+                }
+                Abilities::FLASHFIRE | Abilities::WELLBAKEDBODY => move_type == PokemonType::FIRE,
+                Abilities::LEVITATE | Abilities::EARTHEATER => {
+                    move_type == PokemonType::GROUND
+                        && mv.id != Choices::THOUSANDARROWS
+                        && defender.item != Items::IRONBALL
+                }
+                Abilities::SAPSIPPER => move_type == PokemonType::GRASS,
+                Abilities::WONDERGUARD => eff <= 1.0,
+                _ => false,
+            };
+            if ability_immune {
+                continue;
+            }
+        }
+        return false;
+    }
+    has_usable_damaging
+}
+
 fn evaluate_active_boosts_with_haze_scale(
     side: &Side,
     opp_side: &Side,
@@ -420,23 +481,28 @@ fn evaluate_active_boosts_with_haze_scale(
     } else {
         1.0
     };
+    let walled = if walled_by_active_immunity(pokemon, opp_active) {
+        0.0
+    } else {
+        1.0
+    };
     let def_scale = if side.defense_boost > 0 && opp_ignores_def_boosts(opp_active, pokemon) {
         0.25
     } else {
         1.0
-    } * if side.defense_boost > 0 { hz } else { 1.0 };
+    } * if side.defense_boost > 0 { hz * walled } else { 1.0 };
     let spd_scale = if side.special_defense_boost > 0 && opp_ignores_spd_boosts(opp_active, pokemon) {
         0.25
     } else {
         1.0
-    } * if side.special_defense_boost > 0 { hz } else { 1.0 };
-    let atk_scale = if side.attack_boost > 0 { hz } else { 1.0 };
+    } * if side.special_defense_boost > 0 { hz * walled } else { 1.0 };
+    let atk_scale = if side.attack_boost > 0 { hz * walled } else { 1.0 };
     let spa_scale = if side.special_attack_boost > 0 {
-        hz
+        hz * walled
     } else {
         1.0
     };
-    let spe_scale = if side.speed_boost > 0 { hz } else { 1.0 };
+    let spe_scale = if side.speed_boost > 0 { hz * walled } else { 1.0 };
 
     let mut score = 0.0;
     score += get_boost_multiplier(side.attack_boost) * POKEMON_ATTACK_BOOST * atk_scale;
@@ -446,8 +512,8 @@ fn evaluate_active_boosts_with_haze_scale(
         get_boost_multiplier(side.special_defense_boost) * POKEMON_SPECIAL_DEFENSE_BOOST * spd_scale;
     score += get_boost_multiplier(side.speed_boost) * POKEMON_SPEED_BOOST * spe_scale;
 
-    let off_stage = (side.attack_boost.max(side.special_attack_boost).max(0) as f32) * hz;
-    let spe_stage = (side.speed_boost.max(0) as f32) * hz;
+    let off_stage = (side.attack_boost.max(side.special_attack_boost).max(0) as f32) * hz * walled;
+    let spe_stage = (side.speed_boost.max(0) as f32) * hz * walled;
     let def_stage = (side.defense_boost.max(0) as f32) * def_scale;
     let spd_stage = (side.special_defense_boost.max(0) as f32) * spd_scale;
     let total_def_stages = def_stage + spd_stage;
