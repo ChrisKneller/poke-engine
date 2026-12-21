@@ -148,12 +148,119 @@ fn evaluate_burned(pokemon: &Pokemon) -> f32 {
     base_chip + phys_weight * BURN_PHYSICAL_PER_MOVE
 }
 
-fn evaluate_sleep(pokemon: &Pokemon) -> f32 {
-    match pokemon.rest_turns {
+pub(crate) fn sleep_talk_discount() -> f32 {
+    static W: OnceLock<f32> = OnceLock::new();
+    *W.get_or_init(|| {
+        std::env::var("POKE_ENGINE_SLEEP_TALK_DISCOUNT")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 0.8))
+            .unwrap_or(0.0)
+    })
+}
+
+pub(crate) fn full_hp_shield_eval() -> f32 {
+    static W: OnceLock<f32> = OnceLock::new();
+    *W.get_or_init(|| {
+        std::env::var("POKE_ENGINE_FULL_HP_SHIELD_EVAL")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 30.0))
+            .unwrap_or(0.0)
+    })
+}
+
+pub(crate) fn slow_speed_scale() -> f32 {
+    static W: OnceLock<f32> = OnceLock::new();
+    *W.get_or_init(|| {
+        std::env::var("POKE_ENGINE_SLOW_SPEED_SCALE")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+            .unwrap_or(0.0)
+    })
+}
+
+pub fn speed_relevance_with_scale(pokemon: &Pokemon, scale: f32) -> f32 {
+    if scale <= 0.0 {
+        return 1.0;
+    }
+    let raw_rel = ((pokemon.speed as f32 - 120.0) / 140.0).clamp(0.15, 1.0);
+    1.0 - scale * (1.0 - raw_rel)
+}
+
+pub fn evaluate_sleep_with_discount(pokemon: &Pokemon, discount: f32) -> f32 {
+    let base = match pokemon.rest_turns {
         1 => 0.0,
         2 => POKEMON_ASLEEP * 0.5,
         _ => POKEMON_ASLEEP,
+    };
+    if discount > 0.0
+        && pokemon
+            .moves
+            .into_iter()
+            .any(|mv| mv.id == Choices::SLEEPTALK && !mv.disabled && mv.pp > 0)
+    {
+        base * (1.0 - discount.clamp(0.0, 0.8))
+    } else {
+        base
     }
+}
+
+fn evaluate_sleep(pokemon: &Pokemon) -> f32 {
+    evaluate_sleep_with_discount(pokemon, sleep_talk_discount())
+}
+
+pub fn evaluate_full_hp_shield_with_bonus(
+    side: &Side,
+    opp_side: &Side,
+    pkmn: &Pokemon,
+    is_active: bool,
+    bonus: f32,
+) -> f32 {
+    if bonus <= 0.0
+        || pkmn.hp <= 0
+        || pkmn.hp != pkmn.maxhp
+        || !matches!(
+            pkmn.ability,
+            Abilities::MULTISCALE | Abilities::SHADOWSHIELD | Abilities::TERASHELL
+        )
+    {
+        return 0.0;
+    }
+    if matches!(
+        pkmn.status,
+        PokemonStatus::BURN | PokemonStatus::POISON | PokemonStatus::TOXIC
+    ) {
+        return 0.0;
+    }
+    if is_active
+        && (side
+            .volatile_statuses
+            .contains(&PokemonVolatileStatus::LEECHSEED)
+            || side
+                .volatile_statuses
+                .contains(&PokemonVolatileStatus::SALTCURE))
+    {
+        return 0.0;
+    }
+    if is_active {
+        let opp_active = opp_side.get_active_immutable();
+        if opp_active.hp > 0 {
+            if opp_active.ability == Abilities::NEUTRALIZINGGAS {
+                return 0.0;
+            }
+            if matches!(pkmn.ability, Abilities::MULTISCALE | Abilities::TERASHELL)
+                && bypasses_unaware(opp_active)
+            {
+                return 0.0;
+            }
+        }
+    }
+    bonus
 }
 
 fn get_boost_multiplier(boost: i8) -> f32 {
@@ -218,7 +325,9 @@ fn evaluate_hazards(pokemon: &Pokemon, side: &Side, has_switch: bool) -> f32 {
                     | Abilities::CONTRARY
             );
         if !web_immune {
-            score += side.side_conditions.sticky_web as f32 * STICKY_WEB;
+            score += side.side_conditions.sticky_web as f32
+                * STICKY_WEB
+                * speed_relevance_with_scale(pokemon, slow_speed_scale());
         }
     }
 
@@ -297,7 +406,9 @@ fn evaluate_pokemon(pokemon: &Pokemon, has_switch: bool) -> f32 {
         PokemonStatus::BURN => evaluate_burned(pokemon),
         PokemonStatus::FREEZE => POKEMON_FROZEN,
         PokemonStatus::SLEEP => evaluate_sleep(pokemon),
-        PokemonStatus::PARALYZE => POKEMON_PARALYZED,
+        PokemonStatus::PARALYZE => {
+            POKEMON_PARALYZED * (0.5 + 0.5 * speed_relevance_with_scale(pokemon, slow_speed_scale()))
+        }
         PokemonStatus::TOXIC => evaluate_poison(pokemon, POKEMON_TOXIC),
         PokemonStatus::POISON => evaluate_poison(pokemon, POKEMON_POISONED),
         PokemonStatus::NONE => 0.0,
@@ -712,6 +823,8 @@ fn evaluate_active_boosts_with_haze_scale(
         };
     let spe_scale = if side.speed_boost > 0 {
         hz * walled
+    } else if side.speed_boost < 0 {
+        speed_relevance_with_scale(pokemon, slow_speed_scale())
     } else {
         1.0
     };
@@ -917,11 +1030,19 @@ fn evaluate_side(side: &Side, opp_side: &Side) -> f32 {
     let mut used_tera_pen: Option<f32> = None;
     while let Some(pkmn) = iter.next() {
         if pkmn.hp > 0 {
+            let is_active = iter.pokemon_index == side.active_index;
             let mon_score = (evaluate_pokemon(pkmn, has_switch)
                 + evaluate_hazards(pkmn, side, has_switch))
-            .max(POKEMON_ALIVE);
+            .max(POKEMON_ALIVE)
+                + evaluate_full_hp_shield_with_bonus(
+                    side,
+                    opp_side,
+                    pkmn,
+                    is_active,
+                    full_hp_shield_eval(),
+                );
             score += mon_score;
-            if iter.pokemon_index == side.active_index {
+            if is_active {
                 if side
                     .volatile_statuses
                     .contains(&PokemonVolatileStatus::LEECHSEED)
@@ -1637,5 +1758,119 @@ mod bucket_a_evaluate_tests {
         let mut swapped = dirge.clone();
         std::mem::swap(&mut swapped.side_one, &mut swapped.side_two);
         assert_eq!(evaluate(&dirge), -evaluate(&swapped));
+    }
+}
+
+#[cfg(test)]
+mod bucket_b_lever_tests {
+    use super::*;
+    use crate::state::PokemonMoveIndex;
+
+    #[test]
+    fn defaults_are_zero_no_op() {
+        assert_eq!(sleep_talk_discount(), 0.0);
+        assert_eq!(full_hp_shield_eval(), 0.0);
+        assert_eq!(slow_speed_scale(), 0.0);
+
+        let mut p = Pokemon::default();
+        p.speed = 106;
+        assert_eq!(speed_relevance_with_scale(&p, 0.0), 1.0);
+    }
+
+    #[test]
+    fn sleep_talk_discount_scales_rest_monotonically_and_requires_pp() {
+        let mut p = Pokemon::default();
+        p.status = PokemonStatus::SLEEP;
+        p.rest_turns = 3;
+        p.moves[&PokemonMoveIndex::M0].id = Choices::SLEEPTALK;
+        p.moves[&PokemonMoveIndex::M0].pp = 16;
+
+        assert_eq!(evaluate_sleep_with_discount(&p, 0.0), -25.0);
+        assert!((evaluate_sleep_with_discount(&p, 0.4) - (-15.0)).abs() < 1e-4);
+        assert!((evaluate_sleep_with_discount(&p, 0.6) - (-10.0)).abs() < 1e-4);
+
+        p.rest_turns = 2;
+        assert!((evaluate_sleep_with_discount(&p, 0.4) - (-7.5)).abs() < 1e-4);
+        p.rest_turns = 1;
+        assert_eq!(evaluate_sleep_with_discount(&p, 0.4), 0.0);
+
+        // No PP -> no discount
+        p.rest_turns = 3;
+        p.moves[&PokemonMoveIndex::M0].pp = 0;
+        assert_eq!(evaluate_sleep_with_discount(&p, 0.6), -25.0);
+    }
+
+    #[test]
+    fn full_hp_shield_bonus_guards_chip_status_eot_and_bypass() {
+        let mut side = Side::default();
+        let mut opp = Side::default();
+        let d = side.get_active();
+        d.ability = Abilities::MULTISCALE;
+        d.maxhp = 355;
+        d.hp = 355;
+
+        assert_eq!(
+            evaluate_full_hp_shield_with_bonus(&side, &opp, side.get_active_immutable(), true, 15.0),
+            15.0
+        );
+        // Chipped
+        side.get_active().hp = 354;
+        assert_eq!(
+            evaluate_full_hp_shield_with_bonus(&side, &opp, side.get_active_immutable(), true, 15.0),
+            0.0
+        );
+        // Status EoT chip
+        side.get_active().hp = 355;
+        side.get_active().status = PokemonStatus::BURN;
+        assert_eq!(
+            evaluate_full_hp_shield_with_bonus(&side, &opp, side.get_active_immutable(), true, 15.0),
+            0.0
+        );
+        // Active Salt Cure volatile
+        side.get_active().status = PokemonStatus::NONE;
+        side.volatile_statuses.insert(PokemonVolatileStatus::SALTCURE);
+        assert_eq!(
+            evaluate_full_hp_shield_with_bonus(&side, &opp, side.get_active_immutable(), true, 15.0),
+            0.0
+        );
+        side.volatile_statuses.remove(&PokemonVolatileStatus::SALTCURE);
+
+        // Mold Breaker cancels Multiscale/Tera Shell, NOT Shadow Shield
+        opp.get_active().hp = 300;
+        opp.get_active().ability = Abilities::MOLDBREAKER;
+        assert_eq!(
+            evaluate_full_hp_shield_with_bonus(&side, &opp, side.get_active_immutable(), true, 15.0),
+            0.0
+        );
+        side.get_active().ability = Abilities::TERASHELL;
+        assert_eq!(
+            evaluate_full_hp_shield_with_bonus(&side, &opp, side.get_active_immutable(), true, 15.0),
+            0.0
+        );
+        side.get_active().ability = Abilities::SHADOWSHIELD;
+        assert_eq!(
+            evaluate_full_hp_shield_with_bonus(&side, &opp, side.get_active_immutable(), true, 15.0),
+            15.0
+        );
+        // Neutralizing Gas cancels Shadow Shield too
+        opp.get_active().ability = Abilities::NEUTRALIZINGGAS;
+        assert_eq!(
+            evaluate_full_hp_shield_with_bonus(&side, &opp, side.get_active_immutable(), true, 15.0),
+            0.0
+        );
+    }
+
+    #[test]
+    fn slow_speed_relevance_ramps_smoothly() {
+        let mut p = Pokemon::default();
+        p.speed = 106;
+        assert!((speed_relevance_with_scale(&p, 1.0) - 0.15).abs() < 1e-4);
+        assert!((speed_relevance_with_scale(&p, 0.5) - 0.575).abs() < 1e-4);
+        p.speed = 190;
+        assert!((speed_relevance_with_scale(&p, 1.0) - 0.5).abs() < 1e-4);
+        p.speed = 260;
+        assert!((speed_relevance_with_scale(&p, 1.0) - 1.0).abs() < 1e-4);
+        p.speed = 400;
+        assert!((speed_relevance_with_scale(&p, 1.0) - 1.0).abs() < 1e-4);
     }
 }
