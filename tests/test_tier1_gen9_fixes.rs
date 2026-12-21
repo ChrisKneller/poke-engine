@@ -946,13 +946,21 @@ fn test_walled_by_active_immunity_zeroes_positive_boost_eval() {
     dropped.side_one.defense_boost = -2;
     assert!(evaluate(&dropped) < evaluate(&base));
 
-    // 3. Same +6/+6 Dondozo vs Unaware Clodsire keeps full positive boost credit
+    // 3. Same +6/+6 Dondozo vs non-immune, non-Unaware Clodsire keeps full positive boost credit;
+    //    vs Unaware Clodsire, boosts are discounted below 150.0.
+    let mut neutral_base = base.clone();
+    neutral_base.side_two.get_active().ability = Abilities::NONE;
+    let mut neutral_boosted = neutral_base.clone();
+    neutral_boosted.side_one.attack_boost = 6;
+    neutral_boosted.side_one.defense_boost = 6;
+    assert!(evaluate(&neutral_boosted) - evaluate(&neutral_base) > 250.0);
+
     let mut unaware_base = base.clone();
     unaware_base.side_two.get_active().ability = Abilities::UNAWARE;
     let mut unaware_boosted = unaware_base.clone();
     unaware_boosted.side_one.attack_boost = 6;
     unaware_boosted.side_one.defense_boost = 6;
-    assert!(evaluate(&unaware_boosted) - evaluate(&unaware_base) > 250.0);
+    assert!(evaluate(&unaware_boosted) - evaluate(&unaware_base) < 150.0);
 
     // 4. Mold Breaker bypasses Water Absorb
     let mut mb_base = base.clone();

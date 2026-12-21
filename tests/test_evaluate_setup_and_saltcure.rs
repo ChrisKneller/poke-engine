@@ -601,6 +601,13 @@ fn test_offense_speed_synergy_and_unaware_bypass_setup_alarm() {
     s_ndm.side_one.speed_boost = 2;
     assert_eq!(evaluate(&s_ndm), 180.0);
     s_ndm.side_one.get_active().moves.m0.pp = 0;
+    let ndm_no_pp_vs_unaware = evaluate(&s_ndm);
+    assert!(
+        ndm_no_pp_vs_unaware < 156.0,
+        "Expected depleted Sunsteel Strike vs active Unaware to be discounted below 156.0, got {}",
+        ndm_no_pp_vs_unaware
+    );
+    s_ndm.side_two.get_active().ability = Abilities::NONE;
     assert_eq!(evaluate(&s_ndm), 156.0);
 }
 
