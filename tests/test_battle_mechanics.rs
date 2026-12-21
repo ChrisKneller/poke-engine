@@ -16177,11 +16177,12 @@ fn test_population_bomb_with_widelens() {
 
     let expected_instructions = vec![
         StateInstructions {
-            percentage: 10.000002,
+            // Wide Lens boosts Population Bomb accuracy from 90% to 99% (f32: 90.0 * 1.1).
+            percentage: 0.99999905,
             instruction_list: vec![],
         },
         StateInstructions {
-            percentage: 90.0,
+            percentage: 99.0,
             instruction_list: vec![
                 Instruction::Damage(DamageInstruction {
                     side_ref: SideReference::SideTwo,

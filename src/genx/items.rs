@@ -1584,6 +1584,42 @@ pub fn item_modify_attack_being_used(
                 attacking_choice.base_power *= 2.0;
             }
         }
+        Items::WIDELENS => {
+            if attacking_choice.accuracy < 100.0 {
+                attacking_choice.accuracy = (attacking_choice.accuracy * 1.1).min(100.0);
+            }
+        }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_lens_boosts_accuracy_and_clamps_to_100() {
+        let mut state = State::default();
+        state.side_one.get_active().item = Items::WIDELENS;
+
+        let mut dual_wingbeat = Choice::default();
+        dual_wingbeat.accuracy = 90.0;
+        item_modify_attack_being_used(&state, &mut dual_wingbeat, &SideReference::SideOne);
+        assert!((dual_wingbeat.accuracy - 99.0).abs() < 1e-4);
+
+        let mut stone_edge = Choice::default();
+        stone_edge.accuracy = 80.0;
+        item_modify_attack_being_used(&state, &mut stone_edge, &SideReference::SideOne);
+        assert!((stone_edge.accuracy - 88.0).abs() < 1e-4);
+
+        let mut rock_slide = Choice::default();
+        rock_slide.accuracy = 95.0;
+        item_modify_attack_being_used(&state, &mut rock_slide, &SideReference::SideOne);
+        assert!((rock_slide.accuracy - 100.0).abs() < 1e-4);
+
+        let mut guaranteed = Choice::default();
+        guaranteed.accuracy = 100.0;
+        item_modify_attack_being_used(&state, &mut guaranteed, &SideReference::SideOne);
+        assert!((guaranteed.accuracy - 100.0).abs() < 1e-4);
     }
 }
