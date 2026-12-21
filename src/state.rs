@@ -1901,6 +1901,9 @@ impl State {
             Instruction::ChangeSpeed(instruction) => {
                 self.get_side(&instruction.side_ref).get_active().speed += instruction.amount;
             }
+            Instruction::ChangeMaxHp(instruction) => {
+                self.get_side(&instruction.side_ref).get_active().maxhp += instruction.amount;
+            }
             Instruction::EnableMove(instruction) => {
                 self.enable_move(&instruction.side_ref, &instruction.move_index)
             }
@@ -2120,6 +2123,9 @@ impl State {
             }
             Instruction::ChangeSpeed(instruction) => {
                 self.get_side(&instruction.side_ref).get_active().speed -= instruction.amount;
+            }
+            Instruction::ChangeMaxHp(instruction) => {
+                self.get_side(&instruction.side_ref).get_active().maxhp -= instruction.amount;
             }
             Instruction::ChangeWish(instruction) => {
                 self.unset_wish(&instruction.side_ref, instruction.wish_amount_change)

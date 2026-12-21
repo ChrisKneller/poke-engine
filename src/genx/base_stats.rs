@@ -26,6 +26,9 @@ impl PokemonName {
             PokemonName::PALAFINHERO => Some((100, 160, 97, 106, 87, 100)),
             PokemonName::EISCUE => Some((75, 80, 110, 65, 90, 50)),
             PokemonName::EISCUENOICE => Some((75, 80, 70, 65, 50, 130)),
+            PokemonName::TERAPAGOS => Some((90, 65, 85, 65, 85, 60)),
+            PokemonName::TERAPAGOSTERASTAL => Some((95, 95, 110, 105, 110, 85)),
+            PokemonName::TERAPAGOSSTELLAR => Some((160, 105, 110, 130, 110, 85)),
 
             // megas
             PokemonName::VENUSAURMEGA => Some((80, 100, 123, 122, 120, 80)),

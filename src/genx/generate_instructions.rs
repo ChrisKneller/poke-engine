@@ -36,7 +36,8 @@ use super::items::{
 use super::state::{MoveChoice, PokemonVolatileStatus, Terrain, Weather};
 use crate::choices::{Choice, MoveCategory};
 use crate::instruction::{
-    ChangeStatusInstruction, DamageInstruction, Instruction, StateInstructions, SwitchInstruction,
+    ChangeStatInstruction, ChangeStatusInstruction, DamageInstruction, Instruction,
+    StateInstructions, SwitchInstruction,
 };
 use crate::state::{
     LastUsedMove, PokemonBoostableStat, PokemonIndex, PokemonMoveIndex, PokemonSideCondition,
@@ -4057,6 +4058,27 @@ fn apply_terastallize(
                 name_change: PokemonName::TERAPAGOSSTELLAR as i16 - active_pkmn.id as i16,
             }));
         active_pkmn.id = PokemonName::TERAPAGOSSTELLAR;
+        active_pkmn.recalculate_stats(&side_ref, instructions);
+        let new_maxhp = active_pkmn.calculate_stats_from_base_stats().0;
+        let hp_delta = new_maxhp - active_pkmn.maxhp;
+        if hp_delta != 0 {
+            instructions
+                .instruction_list
+                .push(Instruction::ChangeMaxHp(ChangeStatInstruction {
+                    side_ref,
+                    amount: hp_delta,
+                }));
+            active_pkmn.maxhp = new_maxhp;
+            if hp_delta > 0 && active_pkmn.hp > 0 {
+                instructions
+                    .instruction_list
+                    .push(Instruction::Heal(HealInstruction {
+                        side_ref,
+                        heal_amount: hp_delta,
+                    }));
+                active_pkmn.hp += hp_delta;
+            }
+        }
 
         if active_pkmn.ability != Abilities::TERAFORMZERO {
             instructions

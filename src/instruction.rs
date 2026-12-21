@@ -65,6 +65,7 @@ pub enum Instruction {
     ChangeSpecialAttack(ChangeStatInstruction),
     ChangeSpecialDefense(ChangeStatInstruction),
     ChangeSpeed(ChangeStatInstruction),
+    ChangeMaxHp(ChangeStatInstruction),
     DisableMove(DisableMoveInstruction),
     EnableMove(EnableMoveInstruction),
     ChangeWish(ChangeWishInstruction),
@@ -222,6 +223,9 @@ impl fmt::Debug for Instruction {
             }
             Instruction::ChangeSpeed(c) => {
                 write!(f, "ChangeSpeed {:?}: {}", c.side_ref, c.amount)
+            }
+            Instruction::ChangeMaxHp(c) => {
+                write!(f, "ChangeMaxHp {:?}: {}", c.side_ref, c.amount)
             }
             Instruction::DisableMove(d) => {
                 write!(f, "DisableMove {:?}: {:?}", d.side_ref, d.move_index)

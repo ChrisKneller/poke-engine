@@ -369,3 +369,104 @@ fn test_stellar_type_effectiveness_modifier_and_super_effective_triggers() {
         base_max
     );
 }
+
+#[test]
+fn test_terapagos_terastal_move_tera_recalculates_stellar_stats_and_reverses() {
+    use poke_engine::state::PokemonNature;
+
+    let mut state = State::default();
+    let p1 = state.side_one.get_active();
+    p1.id = PokemonName::TERAPAGOSTERASTAL;
+    p1.level = 100;
+    p1.types = (PokemonType::NORMAL, PokemonType::TYPELESS);
+    p1.base_types = (PokemonType::NORMAL, PokemonType::TYPELESS);
+    p1.nature = PokemonNature::IMPISH;
+    p1.evs = (252, 0, 252, 0, 0, 4);
+    let base_stats = p1.calculate_stats_from_base_stats();
+    p1.maxhp = base_stats.0;
+    p1.hp = base_stats.0;
+    p1.attack = base_stats.1;
+    p1.defense = base_stats.2;
+    p1.special_attack = base_stats.3;
+    p1.special_defense = base_stats.4;
+    p1.speed = base_stats.5;
+    p1.ability = Abilities::TERASHELL;
+    p1.base_ability = Abilities::TERASHELL;
+    p1.tera_type = PokemonType::STELLAR;
+    p1.terastallized = false;
+    p1.moves[&PokemonMoveIndex::M0].id = Choices::TERASTARSTORM;
+    p1.moves[&PokemonMoveIndex::M0].choice = MOVES.get(&Choices::TERASTARSTORM).unwrap().clone();
+    p1.moves[&PokemonMoveIndex::M0].pp = 16;
+    p1.moves[&PokemonMoveIndex::M0].disabled = false;
+
+    // Pre-Tera Impish Terapagos-Terastal has Atk (226) > SpA (221) and maxhp 394.
+    assert_eq!(p1.maxhp, 394);
+    assert!(p1.attack > p1.special_attack);
+
+    let orig_id = p1.id;
+    let orig_hp = p1.hp;
+    let orig_maxhp = p1.maxhp;
+    let orig_atk = p1.attack;
+    let orig_spa = p1.special_attack;
+    let orig_ability = p1.ability;
+    let orig_tera = p1.terastallized;
+
+    set_skeledirge_defender(&mut state, true);
+    state.side_two.get_active().hp = 267;
+    state.side_two.get_active().moves[&PokemonMoveIndex::M0].id = Choices::SPLASH;
+    state.side_two.get_active().moves[&PokemonMoveIndex::M0].choice =
+        MOVES.get(&Choices::SPLASH).unwrap().clone();
+    state.side_two.get_active().moves[&PokemonMoveIndex::M0].pp = 40;
+    state.side_two.get_active().moves[&PokemonMoveIndex::M0].disabled = false;
+
+    let mut ins_list = generate_instructions_from_move_pair(
+        &mut state,
+        &MoveChoice::MoveTera(PokemonMoveIndex::M0),
+        &MoveChoice::Move(PokemonMoveIndex::M0),
+        false,
+    );
+    let ins = ins_list.pop().expect("expected instructions");
+    let dmg_to_dirge: i16 = ins
+        .instruction_list
+        .iter()
+        .filter_map(|i| match i {
+            Instruction::Damage(d) if d.side_ref == SideReference::SideTwo => Some(d.damage_amount),
+            _ => None,
+        })
+        .sum();
+    // Must hit Specially (Stellar SpA 266 > Atk 246) and KO 267 HP Tera Fairy Skeledirge.
+    assert!(
+        dmg_to_dirge >= 267,
+        "Expected Impish Terapagos-Terastal MoveTera Tera Starstorm to hit Specially and OHKO 267 HP Tera Fairy Skeledirge, got dmg={}",
+        dmg_to_dirge
+    );
+
+    // Apply then reverse to verify exact reversibility.
+    state.apply_instructions(&ins.instruction_list);
+    {
+        let a = state.side_one.get_active_immutable();
+        assert_eq!(a.id, PokemonName::TERAPAGOSSTELLAR);
+        assert_eq!(a.maxhp, orig_maxhp + 130);
+        assert_eq!(a.hp, orig_hp + 130);
+        assert!(
+            a.special_attack > a.attack,
+            "Expected Stellar SpA ({}) > Atk ({})",
+            a.special_attack,
+            a.attack
+        );
+        assert_eq!(a.ability, Abilities::TERAFORMZERO);
+        assert!(a.terastallized);
+    }
+
+    state.reverse_instructions(&ins.instruction_list);
+    {
+        let a = state.side_one.get_active_immutable();
+        assert_eq!(a.id, orig_id);
+        assert_eq!(a.hp, orig_hp);
+        assert_eq!(a.maxhp, orig_maxhp);
+        assert_eq!(a.attack, orig_atk);
+        assert_eq!(a.special_attack, orig_spa);
+        assert_eq!(a.ability, orig_ability);
+        assert_eq!(a.terastallized, orig_tera);
+    }
+}
