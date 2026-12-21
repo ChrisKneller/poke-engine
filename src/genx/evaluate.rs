@@ -707,7 +707,7 @@ fn attacking_category_usage(pokemon: &Pokemon, side: &Side) -> (bool, bool) {
     }
 }
 
-fn active_unaware_boost_scales(pokemon: &Pokemon, opp_side: &Side) -> (f32, f32) {
+fn active_unaware_boost_scales(side: &Side, pokemon: &Pokemon, opp_side: &Side) -> (f32, f32) {
     let opp_active = opp_side.get_active_immutable();
     let gas_active = pokemon.ability == Abilities::NEUTRALIZINGGAS
         || opp_active.ability == Abilities::NEUTRALIZINGGAS;
@@ -733,8 +733,18 @@ fn active_unaware_boost_scales(pokemon: &Pokemon, opp_side: &Side) -> (f32, f32)
             && mv.pp > 0
             && matches!(mv.id, Choices::STOREDPOWER | Choices::POWERTRIP)
     });
+    let has_unknown_slot = pokemon.moves.into_iter().any(|mv| mv.id == Choices::NONE);
+    let pos_boost_sum = side.attack_boost.max(0)
+        + side.defense_boost.max(0)
+        + side.special_attack_boost.max(0)
+        + side.special_defense_boost.max(0)
+        + side.speed_boost.max(0);
     let off_scale = if bypasses_unaware(pokemon) || has_boost_bp_move {
         1.0
+    } else if has_unknown_slot && pos_boost_sum >= 6 {
+        disc.max(0.75)
+    } else if has_unknown_slot && pos_boost_sum >= 4 {
+        disc.max(0.50)
     } else {
         disc
     };
@@ -788,7 +798,8 @@ fn evaluate_active_boosts_with_haze_scale(
     let (uses_atk, uses_spa) = attacking_category_usage(pokemon, side);
     let atk_cat = if uses_atk { 1.0 } else { 0.0 };
     let spa_cat = if uses_spa { 1.0 } else { 0.0 };
-    let (off_unaware_scale, def_unaware_scale) = active_unaware_boost_scales(pokemon, opp_side);
+    let (off_unaware_scale, def_unaware_scale) =
+        active_unaware_boost_scales(side, pokemon, opp_side);
 
     let def_scale = if side.defense_boost > 0 && opp_ignores_def_boosts(opp_active, pokemon) {
         0.25
@@ -1430,16 +1441,22 @@ mod bucket_a_evaluate_tests {
         base.side_two.pokemon[PokemonIndex::P1].hp = 300;
         base.side_two.pokemon[PokemonIndex::P1].maxhp = 300;
 
-        let (off_full, def_full) =
-            active_unaware_boost_scales(base.side_one.get_active_immutable(), &base.side_two);
+        let (off_full, def_full) = active_unaware_boost_scales(
+            &base.side_one,
+            base.side_one.get_active_immutable(),
+            &base.side_two,
+        );
         assert!((off_full - 0.25).abs() < 1e-4);
         assert!((def_full - 0.25).abs() < 1e-4);
 
         // Low-HP Unaware wall scales smoothly between 0.25 and 1.0
         let mut low_hp = base.clone();
         low_hp.side_two.get_active().hp = 100; // 20% HP -> 1 - 0.75 * 0.2 = 0.85
-        let (off_low, def_low) =
-            active_unaware_boost_scales(low_hp.side_one.get_active_immutable(), &low_hp.side_two);
+        let (off_low, def_low) = active_unaware_boost_scales(
+            &low_hp.side_one,
+            low_hp.side_one.get_active_immutable(),
+            &low_hp.side_two,
+        );
         assert!((off_low - 0.85).abs() < 1e-4);
         assert!((def_low - 0.85).abs() < 1e-4);
 
@@ -1449,6 +1466,7 @@ mod bucket_a_evaluate_tests {
             solo_unaware.side_two.pokemon.pkmn[idx].hp = 0;
         }
         let (off_solo, def_solo) = active_unaware_boost_scales(
+            &solo_unaware.side_one,
             solo_unaware.side_one.get_active_immutable(),
             &solo_unaware.side_two,
         );
@@ -1464,16 +1482,42 @@ mod bucket_a_evaluate_tests {
         let mut sp = base.clone();
         sp.side_one.get_active().moves.m0 =
             make_mv(Choices::STOREDPOWER, PokemonType::PSYCHIC, MoveCategory::Special, false);
-        let (off_sp, def_sp) =
-            active_unaware_boost_scales(sp.side_one.get_active_immutable(), &sp.side_two);
+        let (off_sp, def_sp) = active_unaware_boost_scales(
+            &sp.side_one,
+            sp.side_one.get_active_immutable(),
+            &sp.side_two,
+        );
         assert_eq!(off_sp, 1.0);
         assert!((def_sp - 0.25).abs() < 1e-4);
+
+        // Unrevealed 4th move slot + high boosts (+4 -> 0.50, +6 -> 0.75) respects Stored Power risk
+        let mut unk_hi = base.clone();
+        unk_hi.side_one.get_active().moves.m3.id = Choices::NONE;
+        unk_hi.side_one.special_attack_boost = 2;
+        unk_hi.side_one.special_defense_boost = 2;
+        let (off_u4, _) = active_unaware_boost_scales(
+            &unk_hi.side_one,
+            unk_hi.side_one.get_active_immutable(),
+            &unk_hi.side_two,
+        );
+        assert!((off_u4 - 0.50).abs() < 1e-4);
+        unk_hi.side_one.special_attack_boost = 3;
+        unk_hi.side_one.special_defense_boost = 3;
+        let (off_u6, _) = active_unaware_boost_scales(
+            &unk_hi.side_one,
+            unk_hi.side_one.get_active_immutable(),
+            &unk_hi.side_two,
+        );
+        assert!((off_u6 - 0.75).abs() < 1e-4);
 
         // Neutralizing Gas disables Unaware discount
         let mut ngas = base.clone();
         ngas.side_one.get_active().ability = Abilities::NEUTRALIZINGGAS;
-        let (off_ng, def_ng) =
-            active_unaware_boost_scales(ngas.side_one.get_active_immutable(), &ngas.side_two);
+        let (off_ng, def_ng) = active_unaware_boost_scales(
+            &ngas.side_one,
+            ngas.side_one.get_active_immutable(),
+            &ngas.side_two,
+        );
         assert_eq!(off_ng, 1.0);
         assert_eq!(def_ng, 1.0);
 
