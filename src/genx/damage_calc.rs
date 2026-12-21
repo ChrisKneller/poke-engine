@@ -224,6 +224,22 @@ fn stab_modifier(choice: &Choice, active_pkmn: &Pokemon) -> f32 {
         return 4915.0 / 4096.0;
     }
 
+    // In Gen 9, Stellar-terastallized Pokemon receive 2.0x on original STAB types and
+    // 4915/4096 (~1.2x) on non-STAB types for standard moves.
+    if active_pkmn.terastallized
+        && active_pkmn.tera_type == PokemonType::STELLAR
+        && attacking_move_type != &PokemonType::STELLAR
+    {
+        let active_types = active_pkmn.types;
+        let move_has_basic_stab =
+            attacking_move_type == &active_types.0 || attacking_move_type == &active_types.1;
+        return if move_has_basic_stab {
+            2.0
+        } else {
+            4915.0 / 4096.0
+        };
+    }
+
     let active_types = active_pkmn.types;
     let move_has_basic_stab =
         attacking_move_type == &active_types.0 || attacking_move_type == &active_types.1;
@@ -1515,5 +1531,22 @@ mod tests {
             Choices::NONE,
             0
         ),
+    }
+
+    #[test]
+    fn test_stellar_tera_boosts_standard_moves() {
+        let mut p = Pokemon::default();
+        p.types = (PokemonType::GHOST, PokemonType::FAIRY);
+        p.tera_type = PokemonType::STELLAR;
+        p.terastallized = true;
+
+        let mut choice = Choice::default();
+        choice.move_id = Choices::SHADOWBALL;
+        choice.move_type = PokemonType::GHOST;
+        assert_eq!(stab_modifier(&choice, &p), 2.0);
+
+        choice.move_id = Choices::MYSTICALFIRE;
+        choice.move_type = PokemonType::FIRE;
+        assert!((stab_modifier(&choice, &p) - (4915.0 / 4096.0)).abs() < 1e-6);
     }
 }
