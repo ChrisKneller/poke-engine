@@ -3,7 +3,7 @@ use super::damage_calc::type_effectiveness_modifier;
 use super::items::Items;
 use super::state::PokemonVolatileStatus;
 use crate::choices::{Choices, MoveCategory};
-use crate::state::{Pokemon, PokemonStatus, PokemonType, Side, State};
+use crate::state::{Pokemon, PokemonBoostableStat, PokemonStatus, PokemonType, Side, State};
 use std::sync::OnceLock;
 
 const POKEMON_ALIVE: f32 = 30.0;
@@ -105,6 +105,9 @@ fn evaluate_burned(pokemon: &Pokemon) -> f32 {
 
     let mut phys_weight: f32 = 0.0;
     for mv in pokemon.moves.into_iter() {
+        if mv.pp <= 0 {
+            continue;
+        }
         if mv.choice.category == MoveCategory::Physical
             && !matches!(
                 mv.id,
@@ -542,7 +545,7 @@ fn walled_by_active_immunity(attacker: &Pokemon, defender: &Pokemon) -> bool {
     has_usable_damaging
 }
 
-fn attacking_category_usage(pokemon: &Pokemon) -> (bool, bool) {
+fn attacking_category_usage(pokemon: &Pokemon, side: &Side) -> (bool, bool) {
     let mut has_unknown_slot = false;
     let mut has_any_damaging = false;
     let mut uses_atk = false;
@@ -573,7 +576,9 @@ fn attacking_category_usage(pokemon: &Pokemon) -> (bool, bool) {
         if matches!(mv.id, Choices::PHOTONGEYSER | Choices::SHELLSIDEARM)
             || (mv.id == Choices::TERABLAST && pokemon.terastallized)
         {
-            if pokemon.attack > pokemon.special_attack {
+            if side.calculate_boosted_stat(PokemonBoostableStat::Attack)
+                > side.calculate_boosted_stat(PokemonBoostableStat::SpecialAttack)
+            {
                 uses_atk = true;
             } else {
                 uses_spa = true;
@@ -669,7 +674,7 @@ fn evaluate_active_boosts_with_haze_scale(
     } else {
         1.0
     };
-    let (uses_atk, uses_spa) = attacking_category_usage(pokemon);
+    let (uses_atk, uses_spa) = attacking_category_usage(pokemon, side);
     let atk_cat = if uses_atk { 1.0 } else { 0.0 };
     let spa_cat = if uses_spa { 1.0 } else { 0.0 };
     let (off_unaware_scale, def_unaware_scale) = active_unaware_boost_scales(pokemon, opp_side);
@@ -1522,23 +1527,55 @@ mod bucket_a_evaluate_tests {
         bp.moves.m2 =
             make_mv(Choices::SEISMICTOSS, PokemonType::FIGHTING, MoveCategory::Physical, false);
         bp.moves.m3 = make_mv(Choices::RECOVER, PokemonType::NORMAL, MoveCategory::Status, false);
-        assert_eq!(attacking_category_usage(&bp), (false, false));
+        assert_eq!(attacking_category_usage(&bp, &Side::default()), (false, false));
 
         // Tera Blast respects terastallized + higher offensive stat
-        let mut tb = Pokemon::default();
-        tb.attack = 300;
-        tb.special_attack = 150;
-        tb.terastallized = true;
-        tb.moves.m0 = make_mv(Choices::TERABLAST, PokemonType::NORMAL, MoveCategory::Special, false);
-        tb.moves.m1 = make_mv(Choices::RECOVER, PokemonType::NORMAL, MoveCategory::Status, false);
-        tb.moves.m2 = make_mv(Choices::PROTECT, PokemonType::NORMAL, MoveCategory::Status, false);
-        tb.moves.m3 = make_mv(Choices::TOXIC, PokemonType::POISON, MoveCategory::Status, false);
-        assert_eq!(attacking_category_usage(&tb), (true, false));
+        let mut tb_side = Side::default();
+        {
+            let tb = tb_side.get_active();
+            tb.attack = 300;
+            tb.special_attack = 150;
+            tb.terastallized = true;
+            tb.moves.m0 =
+                make_mv(Choices::TERABLAST, PokemonType::NORMAL, MoveCategory::Special, false);
+            tb.moves.m1 = make_mv(Choices::RECOVER, PokemonType::NORMAL, MoveCategory::Status, false);
+            tb.moves.m2 = make_mv(Choices::PROTECT, PokemonType::NORMAL, MoveCategory::Status, false);
+            tb.moves.m3 = make_mv(Choices::TOXIC, PokemonType::POISON, MoveCategory::Status, false);
+        }
+        assert_eq!(
+            attacking_category_usage(tb_side.get_active_immutable(), &tb_side),
+            (true, false)
+        );
+
+        // Photon Geyser uses boosted stats (equal raw stats, +2 Atk -> physical)
+        let mut pg_side = Side::default();
+        pg_side.attack_boost = 2;
+        {
+            let pg = pg_side.get_active();
+            pg.attack = 200;
+            pg.special_attack = 200;
+            pg.moves.m0 =
+                make_mv(Choices::PHOTONGEYSER, PokemonType::PSYCHIC, MoveCategory::Special, false);
+            pg.moves.m1 = make_mv(Choices::RECOVER, PokemonType::NORMAL, MoveCategory::Status, false);
+            pg.moves.m2 = make_mv(Choices::PROTECT, PokemonType::NORMAL, MoveCategory::Status, false);
+            pg.moves.m3 = make_mv(Choices::CALMMIND, PokemonType::PSYCHIC, MoveCategory::Status, false);
+        }
+        assert_eq!(
+            attacking_category_usage(pg_side.get_active_immutable(), &pg_side),
+            (true, false)
+        );
+
+        // evaluate_burned skips PP-depleted physical moves
+        let mut empty_phys = Pokemon::default();
+        empty_phys.moves.m0 =
+            make_mv(Choices::WATERFALL, PokemonType::WATER, MoveCategory::Physical, false);
+        empty_phys.moves.m0.pp = 0;
+        assert_eq!(evaluate_burned(&empty_phys), BURN_BASE_CHIP);
 
         // All NONE / unknown slots preserve both (true, true)
         let mut unknown = Pokemon::default();
         unknown.moves[&PokemonMoveIndex::M0].id = Choices::NONE;
-        assert_eq!(attacking_category_usage(&unknown), (true, true));
+        assert_eq!(attacking_category_usage(&unknown, &Side::default()), (true, true));
     }
 
     #[test]
