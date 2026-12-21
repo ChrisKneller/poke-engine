@@ -261,18 +261,72 @@ fn bypasses_unaware(pokemon: &Pokemon) -> bool {
     })
 }
 
+fn opp_ignores_def_boosts(opp_pokemon: &Pokemon, our_pokemon: &Pokemon) -> bool {
+    if opp_pokemon.hp <= 0 {
+        return false;
+    }
+    let armor_blocks_crit = matches!(
+        our_pokemon.ability,
+        Abilities::BATTLEARMOR | Abilities::SHELLARMOR
+    );
+    opp_pokemon.moves.into_iter().any(|mv| {
+        if mv.disabled || mv.pp <= 0 {
+            return false;
+        }
+        matches!(
+            mv.id,
+            Choices::SACREDSWORD | Choices::DARKESTLARIAT | Choices::CHIPAWAY
+        ) || (!armor_blocks_crit
+            && matches!(
+                mv.id,
+                Choices::WICKEDBLOW
+                    | Choices::SURGINGSTRIKES
+                    | Choices::FLOWERTRICK
+                    | Choices::STORMTHROW
+            ))
+    })
+}
+
+fn opp_ignores_spd_boosts(opp_pokemon: &Pokemon, our_pokemon: &Pokemon) -> bool {
+    if opp_pokemon.hp <= 0
+        || matches!(
+            our_pokemon.ability,
+            Abilities::BATTLEARMOR | Abilities::SHELLARMOR
+        )
+    {
+        return false;
+    }
+    opp_pokemon
+        .moves
+        .into_iter()
+        .any(|mv| !mv.disabled && mv.pp > 0 && mv.id == Choices::FROSTBREATH)
+}
+
 fn evaluate_active_boosts(side: &Side, opp_side: &Side, pokemon: &Pokemon) -> f32 {
+    let opp_active = opp_side.get_active_immutable();
+    let def_scale = if side.defense_boost > 0 && opp_ignores_def_boosts(opp_active, pokemon) {
+        0.25
+    } else {
+        1.0
+    };
+    let spd_scale = if side.special_defense_boost > 0 && opp_ignores_spd_boosts(opp_active, pokemon) {
+        0.25
+    } else {
+        1.0
+    };
+
     let mut score = 0.0;
     score += get_boost_multiplier(side.attack_boost) * POKEMON_ATTACK_BOOST;
-    score += get_boost_multiplier(side.defense_boost) * POKEMON_DEFENSE_BOOST;
+    score += get_boost_multiplier(side.defense_boost) * POKEMON_DEFENSE_BOOST * def_scale;
     score += get_boost_multiplier(side.special_attack_boost) * POKEMON_SPECIAL_ATTACK_BOOST;
-    score += get_boost_multiplier(side.special_defense_boost) * POKEMON_SPECIAL_DEFENSE_BOOST;
+    score +=
+        get_boost_multiplier(side.special_defense_boost) * POKEMON_SPECIAL_DEFENSE_BOOST * spd_scale;
     score += get_boost_multiplier(side.speed_boost) * POKEMON_SPEED_BOOST;
 
     let off_stage = side.attack_boost.max(side.special_attack_boost).max(0) as f32;
     let spe_stage = side.speed_boost.max(0) as f32;
-    let def_stage = side.defense_boost.max(0) as f32;
-    let spd_stage = side.special_defense_boost.max(0) as f32;
+    let def_stage = (side.defense_boost.max(0) as f32) * def_scale;
+    let spd_stage = (side.special_defense_boost.max(0) as f32) * spd_scale;
     let total_def_stages = def_stage + spd_stage;
 
     if off_stage > 0.0 {
@@ -521,5 +575,70 @@ mod wish_weight_tests {
             side.pokemon.pkmn[idx].hp = 0;
         }
         assert_eq!(evaluate_regen_pivot_with_scale(&side, &opp, 1.0), 0.0);
+    }
+
+    #[test]
+    fn def_boost_discounted_vs_wicked_blow_and_sacred_sword() {
+        let mut side = Side::default();
+        side.attack_boost = 2;
+        side.defense_boost = 2;
+        let active = side.get_active();
+        active.hp = 400;
+        active.maxhp = 504;
+        active.ability = Abilities::UNAWARE;
+        active.moves.m0.id = Choices::REST;
+        active.moves.m0.pp = 8;
+
+        let make_opp = |move_id: Choices, pp: i8, hp: i16| {
+            let mut o = Side::default();
+            let oa = o.get_active();
+            oa.hp = hp;
+            oa.maxhp = 341;
+            oa.moves.m0.id = move_id;
+            oa.moves.m0.pp = pp;
+            o
+        };
+
+        let normal_opp = make_opp(Choices::EARTHQUAKE, 16, 341);
+        let wb_opp = make_opp(Choices::WICKEDBLOW, 8, 341);
+        let ss_opp = make_opp(Choices::SACREDSWORD, 24, 341);
+        let wb_empty_opp = make_opp(Choices::WICKEDBLOW, 0, 341);
+        let wb_fainted_opp = make_opp(Choices::WICKEDBLOW, 8, 0);
+
+        let our_pkmn = side.get_active_immutable();
+        let normal_score = evaluate_active_boosts(&side, &normal_opp, our_pkmn);
+        let wb_score = evaluate_active_boosts(&side, &wb_opp, our_pkmn);
+        let ss_score = evaluate_active_boosts(&side, &ss_opp, our_pkmn);
+        let wb_empty_score = evaluate_active_boosts(&side, &wb_empty_opp, our_pkmn);
+        let wb_fainted_score = evaluate_active_boosts(&side, &wb_fainted_opp, our_pkmn);
+
+        assert!(
+            wb_score < normal_score,
+            "expected Wicked Blow ({}) < Earthquake ({})",
+            wb_score,
+            normal_score
+        );
+        assert!(
+            ss_score < normal_score,
+            "expected Sacred Sword ({}) < Earthquake ({})",
+            ss_score,
+            normal_score
+        );
+        assert_eq!(wb_empty_score, normal_score);
+        assert_eq!(wb_fainted_score, normal_score);
+
+        // Shell Armor blocks guaranteed-crit Wicked Blow, but NOT Sacred Sword.
+        side.get_active().ability = Abilities::SHELLARMOR;
+        let armor_pkmn = side.get_active_immutable();
+        let armor_normal = evaluate_active_boosts(&side, &normal_opp, armor_pkmn);
+        let armor_wb = evaluate_active_boosts(&side, &wb_opp, armor_pkmn);
+        let armor_ss = evaluate_active_boosts(&side, &ss_opp, armor_pkmn);
+        assert_eq!(armor_wb, armor_normal);
+        assert!(
+            armor_ss < armor_normal,
+            "expected Sacred Sword ({}) < Earthquake ({}) even with Shell Armor",
+            armor_ss,
+            armor_normal
+        );
     }
 }
