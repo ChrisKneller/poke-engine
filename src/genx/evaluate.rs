@@ -734,6 +734,7 @@ fn active_unaware_boost_scales(side: &Side, pokemon: &Pokemon, opp_side: &Side) 
             && matches!(mv.id, Choices::STOREDPOWER | Choices::POWERTRIP)
     });
     let has_unknown_slot = pokemon.moves.into_iter().any(|mv| mv.id == Choices::NONE);
+    let can_learn_boost_bp = pokemon.id.can_learn_boost_bp_move();
     let pos_boost_sum = side.attack_boost.max(0)
         + side.defense_boost.max(0)
         + side.special_attack_boost.max(0)
@@ -741,9 +742,9 @@ fn active_unaware_boost_scales(side: &Side, pokemon: &Pokemon, opp_side: &Side) 
         + side.speed_boost.max(0);
     let off_scale = if bypasses_unaware(pokemon) || has_boost_bp_move {
         1.0
-    } else if has_unknown_slot && pos_boost_sum >= 6 {
+    } else if has_unknown_slot && can_learn_boost_bp && pos_boost_sum >= 6 {
         disc.max(0.75)
-    } else if has_unknown_slot && pos_boost_sum >= 4 {
+    } else if has_unknown_slot && can_learn_boost_bp && pos_boost_sum >= 4 {
         disc.max(0.50)
     } else {
         disc
@@ -1407,6 +1408,7 @@ mod wish_weight_tests {
 mod bucket_a_evaluate_tests {
     use super::*;
     use crate::choices::{Choice, Flags, MoveCategory};
+    use crate::pokemon::PokemonName;
     use crate::state::{Move, PokemonIndex, PokemonMoveIndex};
 
     fn make_mv(id: Choices, move_type: PokemonType, category: MoveCategory, sound: bool) -> Move {
@@ -1490,8 +1492,12 @@ mod bucket_a_evaluate_tests {
         assert_eq!(off_sp, 1.0);
         assert!((def_sp - 0.25).abs() < 1e-4);
 
-        // Unrevealed 4th move slot + high boosts (+4 -> 0.50, +6 -> 0.75) respects Stored Power risk
+        // Unrevealed 4th move slot + high boosts (+4 -> 0.50, +6 -> 0.75) respects Stored Power/Power Trip risk
+        // only for species that can legally learn them in Gen 9 (e.g. Umbreon, Corviknight).
+        assert!(PokemonName::CORVIKNIGHT.can_learn_boost_bp_move());
+        assert!(!PokemonName::KYOGRE.can_learn_boost_bp_move());
         let mut unk_hi = base.clone();
+        unk_hi.side_one.get_active().id = PokemonName::UMBREON;
         unk_hi.side_one.get_active().moves.m3.id = Choices::NONE;
         unk_hi.side_one.special_attack_boost = 2;
         unk_hi.side_one.special_defense_boost = 2;
@@ -1509,6 +1515,22 @@ mod bucket_a_evaluate_tests {
             &unk_hi.side_two,
         );
         assert!((off_u6 - 0.75).abs() < 1e-4);
+
+        // Non-learners with an unrevealed slot keep the full Unaware discount even at +6.
+        for non_learner in [
+            PokemonName::KYOGRE,
+            PokemonName::ZACIANCROWNED,
+            PokemonName::ETERNATUS,
+        ] {
+            let mut nl = unk_hi.clone();
+            nl.side_one.get_active().id = non_learner;
+            let (off_nl, _) = active_unaware_boost_scales(
+                &nl.side_one,
+                nl.side_one.get_active_immutable(),
+                &nl.side_two,
+            );
+            assert!((off_nl - 0.25).abs() < 1e-4);
+        }
 
         // Neutralizing Gas disables Unaware discount
         let mut ngas = base.clone();
