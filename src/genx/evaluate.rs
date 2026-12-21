@@ -86,7 +86,19 @@ fn evaluate_poison(pokemon: &Pokemon, base_score: f32) -> f32 {
     }
 }
 
-fn evaluate_burned(pokemon: &Pokemon) -> f32 {
+pub(crate) fn burn_special_chip() -> f32 {
+    static W: OnceLock<f32> = OnceLock::new();
+    *W.get_or_init(|| {
+        std::env::var("POKE_ENGINE_BURN_SPECIAL_CHIP")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(-25.0, 0.0))
+            .unwrap_or(BURN_BASE_CHIP)
+    })
+}
+
+fn evaluate_burned_with_special_chip(pokemon: &Pokemon, special_chip: f32) -> f32 {
     // burn is not as punishing in certain situations
 
     // guts, marvel scale, quick feet will result in a positive evaluation
@@ -96,12 +108,6 @@ fn evaluate_burned(pokemon: &Pokemon) -> f32 {
         }
         _ => {}
     }
-
-    let base_chip = if pokemon.ability == Abilities::MAGICGUARD {
-        0.0
-    } else {
-        BURN_BASE_CHIP
-    };
 
     let mut phys_weight: f32 = 0.0;
     for mv in pokemon.moves.into_iter() {
@@ -138,6 +144,14 @@ fn evaluate_burned(pokemon: &Pokemon) -> f32 {
         }
     }
 
+    let base_chip = if pokemon.ability == Abilities::MAGICGUARD {
+        0.0
+    } else if phys_weight == 0.0 {
+        special_chip
+    } else {
+        BURN_BASE_CHIP
+    };
+
     let mut phys_weight = phys_weight.min(BURN_MAX_PHYS_WEIGHT);
 
     // don't make burn as punishing for special attackers
@@ -146,6 +160,10 @@ fn evaluate_burned(pokemon: &Pokemon) -> f32 {
     }
 
     base_chip + phys_weight * BURN_PHYSICAL_PER_MOVE
+}
+
+fn evaluate_burned(pokemon: &Pokemon) -> f32 {
+    evaluate_burned_with_special_chip(pokemon, burn_special_chip())
 }
 
 pub(crate) fn sleep_talk_discount() -> f32 {
@@ -1555,16 +1573,29 @@ mod bucket_a_evaluate_tests {
 
     #[test]
     fn burn_eval_fixes_special_chip_utility_pivots_and_clamp_dead_zone() {
-        // Pure special attacker -> -8.0; Magic Guard -> 0.0
+        // Pure special attacker -> default -8.0, tunable via POKE_ENGINE_BURN_SPECIAL_CHIP; Magic Guard -> 0.0
         let mut kyogre = Pokemon::default();
         kyogre.attack = 200;
         kyogre.special_attack = 400;
         kyogre.moves.m0 =
             make_mv(Choices::WATERSPOUT, PokemonType::WATER, MoveCategory::Special, false);
         assert_eq!(evaluate_burned(&kyogre), BURN_BASE_CHIP);
+        assert_eq!(evaluate_burned_with_special_chip(&kyogre, -4.0), -4.0);
+        assert_eq!(evaluate_burned_with_special_chip(&kyogre, 0.0), 0.0);
 
         kyogre.ability = Abilities::MAGICGUARD;
         assert_eq!(evaluate_burned(&kyogre), 0.0);
+        assert_eq!(evaluate_burned_with_special_chip(&kyogre, -4.0), 0.0);
+
+        // Physical attacker is unaffected by special_chip=0.0
+        let mut koraidon = Pokemon::default();
+        koraidon.attack = 369;
+        koraidon.special_attack = 185;
+        koraidon.moves.m0 =
+            make_mv(Choices::COLLISIONCOURSE, PokemonType::FIGHTING, MoveCategory::Physical, false);
+        koraidon.moves.m1 =
+            make_mv(Choices::FLAREBLITZ, PokemonType::FIRE, MoveCategory::Physical, false);
+        assert!((evaluate_burned_with_special_chip(&koraidon, 0.0) - (-44.0)).abs() < 1e-4);
 
         // Alomomola with only Flip Turn -> -8.0 + 0.25 * -18.0 = -12.5
         let mut alo = Pokemon::default();
