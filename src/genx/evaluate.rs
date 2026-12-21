@@ -358,6 +358,23 @@ fn evaluate_active_boosts(side: &Side, opp_side: &Side, pokemon: &Pokemon) -> f3
     score
 }
 
+fn parse_used_tera_penalty(raw: &str) -> Option<f32> {
+    raw.parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(-150.0, 0.0))
+}
+
+fn used_tera_penalty() -> f32 {
+    static W: OnceLock<f32> = OnceLock::new();
+    *W.get_or_init(|| {
+        std::env::var("POKE_ENGINE_USED_TERA_PENALTY")
+            .ok()
+            .and_then(|v| parse_used_tera_penalty(&v))
+            .unwrap_or(USED_TERA)
+    })
+}
+
 fn wish_eval_weight() -> f32 {
     static W: OnceLock<f32> = OnceLock::new();
     *W.get_or_init(|| {
@@ -474,7 +491,7 @@ fn evaluate_side(side: &Side, opp_side: &Side) -> f32 {
         }
     }
     if used_tera {
-        score += USED_TERA;
+        score += used_tera_penalty();
     }
 
     score += side.side_conditions.reflect as f32 * REFLECT;
@@ -640,5 +657,17 @@ mod wish_weight_tests {
             armor_ss,
             armor_normal
         );
+    }
+
+    #[test]
+    fn used_tera_penalty_parsing_and_clamping() {
+        assert_eq!(USED_TERA, -35.0);
+        assert_eq!(parse_used_tera_penalty("-60.0"), Some(-60.0));
+        assert_eq!(parse_used_tera_penalty("-85"), Some(-85.0));
+        assert_eq!(parse_used_tera_penalty("-250.0"), Some(-150.0));
+        assert_eq!(parse_used_tera_penalty("12.5"), Some(0.0));
+        assert_eq!(parse_used_tera_penalty("NaN"), None);
+        assert_eq!(parse_used_tera_penalty("inf"), None);
+        assert_eq!(parse_used_tera_penalty("abc"), None);
     }
 }
