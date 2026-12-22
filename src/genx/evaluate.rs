@@ -238,6 +238,40 @@ pub(crate) fn encore_eval_weight() -> f32 {
     })
 }
 
+pub(crate) fn hp_concavity() -> f32 {
+    static C: OnceLock<f32> = OnceLock::new();
+    *C.get_or_init(|| {
+        std::env::var("POKE_ENGINE_HP_CONCAVITY")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+            .unwrap_or(0.0)
+    })
+}
+
+pub(crate) fn alive_bonus() -> f32 {
+    static B: OnceLock<f32> = OnceLock::new();
+    *B.get_or_init(|| {
+        std::env::var("POKE_ENGINE_ALIVE_BONUS")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(10.0, 100.0))
+            .unwrap_or(POKEMON_ALIVE)
+    })
+}
+
+pub fn evaluate_hp_with_concavity(hp_frac: f32, concavity: f32) -> f32 {
+    let f = hp_frac.clamp(0.0, 1.0);
+    let c = concavity.clamp(0.0, 1.0);
+    if c <= 0.0 {
+        POKEMON_HP * f
+    } else {
+        POKEMON_HP * ((1.0 - c) * f + c * f.sqrt())
+    }
+}
+
 pub fn evaluate_paradox_boost_with_scale(
     side: &Side,
     opp_side: &Side,
@@ -595,7 +629,8 @@ pub fn evaluate_move_pp_with_scale(pokemon: &Pokemon, scale: f32) -> f32 {
 
 fn evaluate_pokemon(pokemon: &Pokemon, has_switch: bool) -> f32 {
     let mut score = 0.0;
-    score += POKEMON_HP * pokemon.hp as f32 / pokemon.maxhp as f32;
+    let hp_frac = (pokemon.hp as f32 / pokemon.maxhp.max(1) as f32).clamp(0.0, 1.0);
+    score += evaluate_hp_with_concavity(hp_frac, hp_concavity());
 
     let mut status_score = match pokemon.status {
         PokemonStatus::BURN => evaluate_burned(pokemon),
@@ -630,7 +665,7 @@ fn evaluate_pokemon(pokemon: &Pokemon, has_switch: bool) -> f32 {
         score = 0.0;
     }
 
-    score += POKEMON_ALIVE;
+    score += alive_bonus();
 
     if pp_scale > 0.0 {
         // Apply zero-anchored PP deficit post-clamp so full-PP mons are unchanged
@@ -1256,7 +1291,7 @@ fn evaluate_side(side: &Side, opp_side: &Side) -> f32 {
             let mon_score = mon_weight
                 * ((evaluate_pokemon(pkmn, has_switch)
                     + evaluate_hazards(pkmn, side, has_switch))
-                .max(POKEMON_ALIVE)
+                .max(alive_bonus())
                     + evaluate_full_hp_shield_with_bonus(
                         side,
                         opp_side,
@@ -2356,5 +2391,29 @@ mod bucket_b_lever_tests {
         side.last_used_move = LastUsedMove::None;
         let none_pen = evaluate_encore_with_weight(&side, &opp, side.get_active_immutable(), -15.0);
         assert!((none_pen - (-7.5)).abs() < 1e-4, "got {}", none_pen);
+    }
+
+    #[test]
+    fn concave_hp_and_alive_bonus_defaults_and_curve() {
+        assert_eq!(hp_concavity(), 0.0);
+        assert_eq!(alive_bonus(), POKEMON_ALIVE);
+
+        // c = 0.0 is an exact linear no-op
+        for &f in &[0.0_f32, 0.05, 0.15, 0.5, 0.85, 1.0] {
+            assert!((evaluate_hp_with_concavity(f, 0.0) - POKEMON_HP * f).abs() < 1e-5);
+        }
+
+        // c = 0.35 anchors 0% -> 0.0 and 100% -> 100.0 while lifting low-HP marginal value
+        let c = 0.35;
+        assert_eq!(evaluate_hp_with_concavity(0.0, c), 0.0);
+        assert!((evaluate_hp_with_concavity(1.0, c) - POKEMON_HP).abs() < 1e-5);
+        let s05 = evaluate_hp_with_concavity(0.05, c);
+        let s15 = evaluate_hp_with_concavity(0.15, c);
+        let s50 = evaluate_hp_with_concavity(0.50, c);
+        assert!(s05 > 5.0 && (s05 - 11.076).abs() < 0.05, "s05={}", s05);
+        assert!(s15 > 15.0 && (s15 - 23.305).abs() < 0.05, "s15={}", s15);
+        assert!(s05 < s15 && s15 < s50 && s50 < POKEMON_HP);
+        // Finishing a 15% mon yields strictly higher swing than linear
+        assert!(s15 > 15.0);
     }
 }
