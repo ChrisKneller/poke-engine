@@ -378,16 +378,16 @@ impl Node {
     }
 
     fn maximize_ucb_for_side(&self, side_options: &[MoveNode], parent_visits: u32) -> usize {
-        side_options
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| {
-                a.ucb1(parent_visits)
-                    .partial_cmp(&b.ucb1(parent_visits))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map(|(i, _)| i)
-            .unwrap_or(0)
+        let mut choice = 0;
+        let mut best_ucb1 = f32::MIN;
+        for (index, node) in side_options.iter().enumerate() {
+            let this_ucb1 = node.ucb1(parent_visits);
+            if this_ucb1 > best_ucb1 {
+                best_ucb1 = this_ucb1;
+                choice = index;
+            }
+        }
+        choice
     }
 
     fn maximize_ucb_for_side_stay_only(
@@ -395,16 +395,19 @@ impl Node {
         side_options: &[MoveNode],
         parent_visits: u32,
     ) -> Option<usize> {
-        side_options
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| crate::mcts::is_stay_in_move(&n.move_choice))
-            .max_by(|(_, a), (_, b)| {
-                a.ucb1(parent_visits)
-                    .partial_cmp(&b.ucb1(parent_visits))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map(|(i, _)| i)
+        let mut choice: Option<usize> = None;
+        let mut best_ucb1 = f32::MIN;
+        for (index, node) in side_options.iter().enumerate() {
+            if !crate::mcts::is_stay_in_move(&node.move_choice) {
+                continue;
+            }
+            let this_ucb1 = node.ucb1(parent_visits);
+            if choice.is_none() || this_ucb1 > best_ucb1 {
+                best_ucb1 = this_ucb1;
+                choice = Some(index);
+            }
+        }
+        choice
     }
 
     /// looks up or creates the child branch for `(s1_index, s2_index)` and
@@ -739,5 +742,41 @@ pub fn perform_mcts_shared_tree_with_options(
             })
             .collect(),
         iteration_count: root.times_visited.load(Ordering::Acquire),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maximize_ucb_breaks_ties_by_first_index() {
+        use crate::state::{PokemonIndex, PokemonMoveIndex};
+
+        let s1 = vec![
+            MoveChoice::Move(PokemonMoveIndex::M0),
+            MoveChoice::Move(PokemonMoveIndex::M1),
+            MoveChoice::Switch(PokemonIndex::P1),
+        ];
+        let s2 = vec![
+            MoveChoice::Switch(PokemonIndex::P1),
+            MoveChoice::Move(PokemonMoveIndex::M0),
+            MoveChoice::Move(PokemonMoveIndex::M1),
+        ];
+        let root = Node::new_root(s1, s2);
+        let opts = root.options.get().unwrap();
+
+        // All unvisited (f32::INFINITY tie): must match mcts.rs and pick index 0 (not Switch at end).
+        assert_eq!(root.maximize_ucb_for_side(&opts.s1, 1), 0);
+
+        // Stay-only skips leading Switch(P1) and picks first unvisited non-switch move (index 1).
+        assert_eq!(root.maximize_ucb_for_side_stay_only(&opts.s2, 1), Some(1));
+
+        // When all moves are switches, stay-only returns None.
+        let switches_only = vec![
+            MoveNode::new(MoveChoice::Switch(PokemonIndex::P1)),
+            MoveNode::new(MoveChoice::Switch(PokemonIndex::P2)),
+        ];
+        assert_eq!(root.maximize_ucb_for_side_stay_only(&switches_only, 1), None);
     }
 }
