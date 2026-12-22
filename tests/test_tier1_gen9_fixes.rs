@@ -1237,3 +1237,376 @@ fn test_struggle_when_all_moves_zero_pp_and_recoil_vs_water_absorb() {
         summary
     );
 }
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_rest_fails_at_full_hp_even_when_statused() {
+    use poke_engine::choices::MOVES;
+    use poke_engine::engine::generate_instructions::generate_instructions_from_move_pair;
+    use poke_engine::engine::state::MoveChoice;
+    use poke_engine::state::{Move, PokemonStatus};
+
+    let mut st = State::default();
+    st.side_one.get_active().hp = st.side_one.get_active().maxhp;
+    st.side_one.get_active().status = PokemonStatus::TOXIC;
+    st.side_one.get_active().moves.m0 = Move {
+        id: Choices::REST,
+        pp: 8,
+        disabled: false,
+        choice: MOVES.get(&Choices::REST).unwrap().clone(),
+    };
+    st.side_two.get_active().moves.m0 = Move {
+        id: Choices::SPLASH,
+        pp: 40,
+        disabled: false,
+        choice: MOVES.get(&Choices::SPLASH).unwrap().clone(),
+    };
+    let ins_vec = generate_instructions_from_move_pair(
+        &mut st,
+        &MoveChoice::Move(PokemonMoveIndex::M0),
+        &MoveChoice::Move(PokemonMoveIndex::M0),
+        false,
+    );
+    for si in &ins_vec {
+        let mut s = st.clone();
+        s.apply_instructions(&si.instruction_list);
+        assert_eq!(
+            s.side_one.get_active_immutable().status,
+            PokemonStatus::TOXIC,
+            "Rest at 100% HP must fail even when statused"
+        );
+        assert_eq!(s.side_one.get_active_immutable().rest_turns, 0);
+    }
+}
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_rest_terrain_grounded_rules() {
+    use poke_engine::choices::MOVES;
+    use poke_engine::engine::generate_instructions::generate_instructions_from_move_pair;
+    use poke_engine::engine::state::{MoveChoice, Terrain};
+    use poke_engine::state::{Move, PokemonStatus, PokemonType};
+
+    let run_rest = |types: (PokemonType, PokemonType), terrain: Terrain| -> PokemonStatus {
+        let mut st = State::default();
+        st.terrain.terrain_type = terrain;
+        st.terrain.turns_remaining = 5;
+        let a = st.side_one.get_active();
+        a.types = types;
+        a.hp = a.maxhp - 20;
+        a.moves.m0 = Move {
+            id: Choices::REST,
+            pp: 8,
+            disabled: false,
+            choice: MOVES.get(&Choices::REST).unwrap().clone(),
+        };
+        st.side_two.get_active().moves.m0 = Move {
+            id: Choices::SPLASH,
+            pp: 40,
+            disabled: false,
+            choice: MOVES.get(&Choices::SPLASH).unwrap().clone(),
+        };
+        let ins_vec = generate_instructions_from_move_pair(
+            &mut st,
+            &MoveChoice::Move(PokemonMoveIndex::M0),
+            &MoveChoice::Move(PokemonMoveIndex::M0),
+            false,
+        );
+        let mut s = st.clone();
+        s.apply_instructions(&ins_vec[0].instruction_list);
+        s.side_one.get_active_immutable().status
+    };
+
+    assert_eq!(
+        run_rest((PokemonType::NORMAL, PokemonType::TYPELESS), Terrain::ELECTRICTERRAIN),
+        PokemonStatus::NONE,
+        "Grounded mon cannot Rest in Electric Terrain"
+    );
+    assert_eq!(
+        run_rest((PokemonType::NORMAL, PokemonType::TYPELESS), Terrain::MISTYTERRAIN),
+        PokemonStatus::NONE,
+        "Grounded mon cannot Rest in Misty Terrain"
+    );
+    assert_eq!(
+        run_rest((PokemonType::NORMAL, PokemonType::FLYING), Terrain::ELECTRICTERRAIN),
+        PokemonStatus::SLEEP,
+        "Flying mon CAN Rest in Electric Terrain"
+    );
+}
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_rage_fist_base_power_scaling_and_cap() {
+    use poke_engine::choices::MOVES;
+    use poke_engine::engine::choice_effects::modify_choice;
+    use poke_engine::state::Move;
+
+    for (hits, expected_bp) in [(0u8, 50.0f32), (1, 100.0), (2, 150.0), (6, 350.0), (9, 350.0)] {
+        let mut st = State::default();
+        st.side_one.get_active().times_attacked = hits;
+        let mut mv = Move {
+            id: Choices::RAGEFIST,
+            pp: 16,
+            disabled: false,
+            choice: MOVES.get(&Choices::RAGEFIST).unwrap().clone(),
+        };
+        let def_choice = st.side_two.get_active_immutable().moves.m0.choice.clone();
+        modify_choice(&st, &mut mv.choice, &def_choice, &SideReference::SideOne);
+        assert_eq!(mv.choice.base_power, expected_bp, "hits={}", hits);
+    }
+}
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_rage_fist_times_attacked_increments_on_direct_hit_and_reverses_not_on_sub() {
+    use poke_engine::choices::MOVES;
+    use poke_engine::engine::generate_instructions::generate_instructions_from_move_pair;
+    use poke_engine::engine::state::{MoveChoice, PokemonVolatileStatus};
+    use poke_engine::state::Move;
+
+    let mut st = State::default();
+    st.side_one.get_active().moves.m0 = Move {
+        id: Choices::TACKLE,
+        pp: 35,
+        disabled: false,
+        choice: MOVES.get(&Choices::TACKLE).unwrap().clone(),
+    };
+    st.side_two.get_active().hp = 500;
+    st.side_two.get_active().maxhp = 500;
+    st.side_two.get_active().moves.m0 = Move {
+        id: Choices::RAGEFIST,
+        pp: 16,
+        disabled: false,
+        choice: MOVES.get(&Choices::RAGEFIST).unwrap().clone(),
+    };
+
+    let ser_before = st.serialize();
+    let ins_direct = generate_instructions_from_move_pair(
+        &mut st,
+        &MoveChoice::Move(PokemonMoveIndex::M0),
+        &MoveChoice::None,
+        false,
+    );
+    assert_eq!(
+        ser_before,
+        st.serialize(),
+        "times_attacked must reverse cleanly after instruction generation"
+    );
+    assert_eq!(st.side_two.get_active_immutable().times_attacked, 0);
+    let mut s_hit = st.clone();
+    s_hit.apply_instructions(&ins_direct[0].instruction_list);
+    assert_eq!(s_hit.side_two.get_active_immutable().times_attacked, 1);
+
+    // Substitute blocks times_attacked increment
+    let mut st_sub = st.clone();
+    st_sub
+        .side_two
+        .volatile_statuses
+        .insert(PokemonVolatileStatus::SUBSTITUTE);
+    st_sub.side_two.substitute_health = 125;
+    let ins_sub = generate_instructions_from_move_pair(
+        &mut st_sub,
+        &MoveChoice::Move(PokemonMoveIndex::M0),
+        &MoveChoice::None,
+        false,
+    );
+    let mut s_sub_after = st_sub.clone();
+    s_sub_after.apply_instructions(&ins_sub[0].instruction_list);
+    assert_eq!(
+        s_sub_after.side_two.get_active_immutable().times_attacked,
+        0,
+        "Hit against Substitute must not increment times_attacked"
+    );
+}
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_pokemon_serialize_roundtrip_times_attacked() {
+    use poke_engine::state::Pokemon;
+
+    let mut p = Pokemon::default();
+    p.once_per_battle_ability_used = false;
+    p.tera_penalty = None;
+    p.times_attacked = 4;
+    let p2 = Pokemon::deserialize(&p.serialize());
+    assert_eq!(p2.times_attacked, 4);
+    assert_eq!(p2.tera_penalty, None);
+    assert!(!p2.once_per_battle_ability_used);
+
+    p.once_per_battle_ability_used = true;
+    p.tera_penalty = Some(-15.0);
+    p.times_attacked = 6;
+    let p3 = Pokemon::deserialize(&p.serialize());
+    assert_eq!(p3.times_attacked, 6);
+    assert_eq!(p3.tera_penalty, Some(-15.0));
+    assert!(p3.once_per_battle_ability_used);
+}
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_rage_fist_2732614832_t42_t43_mcts_repro() {
+    use poke_engine::choices::MOVES;
+    use poke_engine::engine::abilities::Abilities;
+    use poke_engine::engine::items::Items;
+    use poke_engine::engine::state::PokemonVolatileStatus;
+    use poke_engine::mcts::perform_mcts;
+    use poke_engine::pokemon::PokemonName;
+    use poke_engine::state::{Move, Pokemon, PokemonStatus, PokemonType};
+    use std::time::Duration;
+
+    let make_mv = |id: Choices, pp: i8, disabled: bool| Move {
+        id,
+        pp,
+        disabled,
+        choice: MOVES.get(&id).unwrap().clone(),
+    };
+
+    let build_state = |hits: u8, t43: bool| -> State {
+        let mut st = State::default();
+        for idx in [
+            PokemonIndex::P0,
+            PokemonIndex::P1,
+            PokemonIndex::P2,
+            PokemonIndex::P3,
+            PokemonIndex::P4,
+            PokemonIndex::P5,
+        ] {
+            st.side_one.pokemon[idx].hp = 0;
+            st.side_two.pokemon[idx].hp = 0;
+        }
+
+        // Our team: Skeledirge (alive on T42, dead on T43), Alomomola (534/534 brn), Clodsire (135/464)
+        let mut dirge = Pokemon::default();
+        dirge.id = PokemonName::SKELEDIRGE;
+        dirge.types = (PokemonType::FIRE, PokemonType::GHOST);
+        dirge.ability = Abilities::UNAWARE;
+        dirge.item = Items::HEAVYDUTYBOOTS;
+        dirge.hp = if t43 { 0 } else { 159 };
+        dirge.maxhp = 411;
+        dirge.attack = 167;
+        dirge.defense = 328;
+        dirge.special_attack = 256;
+        dirge.special_defense = 186;
+        dirge.speed = 168;
+        dirge.moves.m0 = make_mv(Choices::TORCHSONG, 14, false);
+        dirge.moves.m1 = make_mv(Choices::SLACKOFF, 8, false);
+        dirge.moves.m2 = make_mv(Choices::WILLOWISP, 24, false);
+        dirge.moves.m3 = make_mv(Choices::HEX, 15, false);
+
+        let mut mola = Pokemon::default();
+        mola.id = PokemonName::ALOMOMOLA;
+        mola.types = (PokemonType::WATER, PokemonType::TYPELESS);
+        mola.ability = Abilities::REGENERATOR;
+        mola.item = Items::HEAVYDUTYBOOTS;
+        mola.hp = 534;
+        mola.maxhp = 534;
+        mola.attack = 186;
+        mola.defense = 284;
+        mola.special_attack = 116;
+        mola.special_defense = 127;
+        mola.speed = 121;
+        mola.status = PokemonStatus::BURN;
+        mola.moves.m0 = make_mv(Choices::WISH, 16, false);
+        mola.moves.m1 = make_mv(Choices::PROTECT, 16, false);
+        mola.moves.m2 = make_mv(Choices::FLIPTURN, 30, false);
+        mola.moves.m3 = make_mv(Choices::SCALD, 24, false);
+
+        let mut clod = Pokemon::default();
+        clod.id = PokemonName::CLODSIRE;
+        clod.types = (PokemonType::POISON, PokemonType::GROUND);
+        clod.ability = Abilities::UNAWARE;
+        clod.item = Items::HEAVYDUTYBOOTS;
+        clod.hp = 135;
+        clod.maxhp = 464;
+        clod.attack = 186;
+        clod.defense = 156;
+        clod.special_attack = 113;
+        clod.special_defense = 328;
+        clod.speed = 76;
+        clod.moves.m0 = make_mv(Choices::RECOVER, 8, false);
+        clod.moves.m1 = make_mv(Choices::TOXIC, 16, false);
+        clod.moves.m2 = make_mv(Choices::HAZE, 32, false);
+        clod.moves.m3 = make_mv(Choices::EARTHQUAKE, 16, false);
+
+        if t43 {
+            st.side_one.pokemon[PokemonIndex::P0] = mola;
+            st.side_one.pokemon[PokemonIndex::P1] = clod;
+            st.side_one.pokemon[PokemonIndex::P2] = dirge;
+        } else {
+            st.side_one.pokemon[PokemonIndex::P0] = dirge;
+            st.side_one.pokemon[PokemonIndex::P1] = mola;
+            st.side_one.pokemon[PokemonIndex::P2] = clod;
+            st.side_one.volatile_statuses.insert(PokemonVolatileStatus::TAUNT);
+            st.side_one.volatile_status_durations.taunt = 1;
+            st.side_one.special_attack_boost = 1;
+        }
+
+        // Opp: +1 Atk / +1 Def Annihilape (Leftovers, max HP/SpD bulky spread ~424 HP)
+        let mut ape = Pokemon::default();
+        ape.id = PokemonName::ANNIHILAPE;
+        ape.types = (PokemonType::FIGHTING, PokemonType::GHOST);
+        ape.ability = Abilities::DEFIANT;
+        ape.item = Items::LEFTOVERS;
+        ape.maxhp = 424;
+        ape.hp = if t43 { 153 } else { 127 }; // 36% T43 / 30% T42
+        ape.attack = 266;
+        ape.defense = 196;
+        ape.special_attack = 122;
+        ape.special_defense = 282;
+        ape.speed = 216;
+        ape.times_attacked = hits;
+        ape.moves.m0 = make_mv(Choices::TAUNT, 20, false);
+        ape.moves.m1 = make_mv(Choices::BULKUP, 20, false);
+        ape.moves.m2 = make_mv(Choices::RAGEFIST, 16, false);
+        ape.moves.m3 = make_mv(Choices::DRAINPUNCH, 16, false);
+        st.side_two.pokemon[PokemonIndex::P0] = ape;
+        st.side_two.attack_boost = 1;
+        st.side_two.defense_boost = 1;
+        st
+    };
+
+    let run = |label: &str, hits: u8, t43: bool| -> (String, f32) {
+        let mut st = build_state(hits, t43);
+        let (s1, s2) = st.get_all_options();
+        let res = perform_mcts(&mut st, s1, s2, Duration::from_millis(400), 0);
+        let mut summary: Vec<(String, u32, f32)> = res
+            .s1
+            .iter()
+            .map(|o| {
+                (
+                    o.move_choice.to_string(&st.side_one),
+                    o.visits,
+                    o.total_score / (o.visits.max(1) as f32),
+                )
+            })
+            .collect();
+        summary.sort_by(|a, b| b.1.cmp(&a.1));
+        let top = summary[0].clone();
+        println!("{} (hits={}): {:?}", label, hits, summary);
+        (top.0, top.2)
+    };
+
+    let (_, ev_t42_bug) = run("2732614832 T42 BUG", 0, false);
+    let (_, ev_t42_fix) = run("2732614832 T42 FIX", 2, false);
+    let (_, ev_t43_bug) = run("2732614832 T43 BUG", 0, true);
+    let (_, ev_t43_fix2) = run("2732614832 T43 FIX_HITS2", 2, true);
+    let (_, ev_t43_fix) = run("2732614832 T43 FIX_HITS3", 3, true);
+    assert!(
+        ev_t42_fix < ev_t42_bug - 0.15,
+        "T42 EV must drop sharply once Rage Fist hits=2 (150 BP) is modeled: bug={} fix={}",
+        ev_t42_bug,
+        ev_t42_fix
+    );
+    assert!(
+        ev_t43_fix2 < ev_t43_bug,
+        "T43 EV must be lower with Rage Fist hits=2 (150 BP): bug={} fix2={}",
+        ev_t43_bug,
+        ev_t43_fix2
+    );
+    assert!(
+        ev_t43_fix < ev_t43_bug,
+        "T43 EV must be lower with Rage Fist hits=3 (200 BP): bug={} fix={}",
+        ev_t43_bug,
+        ev_t43_fix
+    );
+}

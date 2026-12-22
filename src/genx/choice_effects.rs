@@ -270,6 +270,10 @@ pub fn modify_choice(
                 attacker_choice.base_power *= 2.0;
             }
         }
+        Choices::RAGEFIST => {
+            let hits = attacking_side.get_active_immutable().times_attacked.min(6) as f32;
+            attacker_choice.base_power = 50.0 + 50.0 * hits;
+        }
         Choices::HYDROSTEAM => {
             if state.weather_is_active(&Weather::SUN) {
                 attacker_choice.base_power *= 3.0; // 1.5x for being in sun, 2x for cancelling out rain debuff
@@ -1467,10 +1471,27 @@ pub fn choice_special_effect(
         }
         Choices::REST => {
             let electric_terrain_active = state.terrain_is_active(&Terrain::ELECTRICTERRAIN);
+            let misty_terrain_active = state.terrain_is_active(&Terrain::MISTYTERRAIN);
+            let sun_active = state.weather_is_active(&Weather::SUN)
+                || state.weather_is_active(&Weather::HARSHSUN);
             let attacking_side = state.get_side(attacking_side_ref);
             let active_index = attacking_side.active_index;
             let active_pkmn = attacking_side.get_active();
-            if active_pkmn.status != PokemonStatus::SLEEP && !electric_terrain_active {
+            let terrain_blocks = (electric_terrain_active || misty_terrain_active)
+                && active_pkmn.is_grounded();
+            let ability_blocks = matches!(
+                active_pkmn.ability,
+                Abilities::INSOMNIA
+                    | Abilities::VITALSPIRIT
+                    | Abilities::COMATOSE
+                    | Abilities::PURIFYINGSALT
+                    | Abilities::SWEETVEIL
+            ) || (active_pkmn.ability == Abilities::LEAFGUARD && sun_active);
+            if active_pkmn.hp < active_pkmn.maxhp
+                && active_pkmn.status != PokemonStatus::SLEEP
+                && !terrain_blocks
+                && !ability_blocks
+            {
                 let heal_amount = active_pkmn.maxhp - active_pkmn.hp;
                 instructions
                     .instruction_list

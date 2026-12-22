@@ -19,7 +19,8 @@ use crate::instruction::{
     DecrementWishInstruction, HealInstruction, RemoveVolatileStatusInstruction,
     SetSecondMoveSwitchOutMoveInstruction, SetSleepTurnsInstruction, ToggleBatonPassingInstruction,
     ToggleDamageDealtHitSubstituteInstruction, ToggleMegaEvolvedInstruction,
-    ToggleOncePerBattleAbilityUsedInstruction, ToggleShedTailingInstruction,
+    ToggleOncePerBattleAbilityUsedInstruction, IncrementTimesAttackedInstruction,
+    ToggleShedTailingInstruction,
     ToggleTrickRoomInstruction,
 };
 use crate::instruction::{ChangeAbilityInstruction, ToggleTerastallizedInstruction};
@@ -1514,6 +1515,7 @@ fn generate_instructions_from_damage(
                 .volatile_statuses
                 .contains(&PokemonVolatileStatus::ENDURE);
             let attacking_pokemon = attacking_side.get_active();
+            let defending_active_index = defending_side.active_index;
             let defending_pokemon = defending_side.get_active();
             let mut knocked_out = false;
             damage_dealt = cmp::min(calculated_damage, defending_pokemon.hp);
@@ -1543,6 +1545,21 @@ fn generate_instructions_from_damage(
                 incoming_instructions
                     .instruction_list
                     .push(damage_instruction);
+
+                if defending_pokemon.times_attacked < 6
+                    && defending_pokemon
+                        .moves
+                        .into_iter()
+                        .any(|m| m.id == Choices::RAGEFIST)
+                {
+                    defending_pokemon.times_attacked += 1;
+                    incoming_instructions.instruction_list.push(
+                        Instruction::IncrementTimesAttacked(IncrementTimesAttackedInstruction {
+                            side_ref: attacking_side_ref.get_other_side(),
+                            pokemon_index: defending_active_index,
+                        }),
+                    );
+                }
 
                 if knocked_out
                     && defending_side

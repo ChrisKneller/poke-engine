@@ -886,6 +886,7 @@ pub struct Pokemon {
     pub tera_type: PokemonType,
     pub once_per_battle_ability_used: bool,
     pub tera_penalty: Option<f32>,
+    pub times_attacked: u8,
     pub transform_backup: Option<Box<TransformBackup>>,
     pub moves: PokemonMoves,
 }
@@ -918,6 +919,7 @@ impl Default for Pokemon {
             tera_type: PokemonType::NORMAL,
             once_per_battle_ability_used: false,
             tera_penalty: None,
+            times_attacked: 0,
             transform_backup: None,
             moves: PokemonMoves {
                 m0: Default::default(),
@@ -1016,7 +1018,14 @@ impl Pokemon {
             .tera_penalty
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(-150.0, 0.0));
-        if let Some(pen) = sanitized_pen {
+        let ta = self.times_attacked.min(6);
+        if ta > 0 {
+            let pen_str = sanitized_pen.map(|p| p.to_string()).unwrap_or_default();
+            format!(
+                "{},{},{},{}",
+                base, self.once_per_battle_ability_used, pen_str, ta
+            )
+        } else if let Some(pen) = sanitized_pen {
             format!("{},{},{}", base, self.once_per_battle_ability_used, pen)
         } else if self.once_per_battle_ability_used {
             format!("{},true", base)
@@ -1085,6 +1094,11 @@ impl Pokemon {
                 .and_then(|s| s.parse::<f32>().ok())
                 .filter(|v| v.is_finite())
                 .map(|v| v.clamp(-150.0, 0.0)),
+            times_attacked: split
+                .get(31)
+                .and_then(|s| s.parse::<u8>().ok())
+                .map(|v| v.min(6))
+                .unwrap_or(0),
             transform_backup: None,
         }
     }
@@ -2020,6 +2034,11 @@ impl State {
                 let active = self.get_side(&instruction.side_ref).get_active();
                 active.once_per_battle_ability_used = !active.once_per_battle_ability_used;
             }
+            Instruction::IncrementTimesAttacked(instruction) => {
+                let pkmn = &mut self.get_side(&instruction.side_ref).pokemon
+                    [instruction.pokemon_index];
+                pkmn.times_attacked = pkmn.times_attacked.saturating_add(1).min(6);
+            }
             Instruction::DecrementPP(instruction) => self.decrement_pp(
                 &instruction.side_ref,
                 &instruction.move_index,
@@ -2234,6 +2253,11 @@ impl State {
             Instruction::ToggleOncePerBattleAbilityUsed(instruction) => {
                 let active = self.get_side(&instruction.side_ref).get_active();
                 active.once_per_battle_ability_used = !active.once_per_battle_ability_used;
+            }
+            Instruction::IncrementTimesAttacked(instruction) => {
+                let pkmn = &mut self.get_side(&instruction.side_ref).pokemon
+                    [instruction.pokemon_index];
+                pkmn.times_attacked = pkmn.times_attacked.saturating_sub(1);
             }
             Instruction::DecrementPP(instruction) => self.increment_pp(
                 &instruction.side_ref,
