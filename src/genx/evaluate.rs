@@ -3,7 +3,7 @@ use super::damage_calc::type_effectiveness_modifier;
 use super::items::Items;
 use super::state::PokemonVolatileStatus;
 use crate::choices::{Choices, MoveCategory};
-use crate::state::{Pokemon, PokemonBoostableStat, PokemonStatus, PokemonType, Side, State};
+use crate::state::{LastUsedMove, Pokemon, PokemonBoostableStat, PokemonStatus, PokemonType, Side, State};
 use std::sync::OnceLock;
 
 const POKEMON_ALIVE: f32 = 30.0;
@@ -200,6 +200,172 @@ pub(crate) fn slow_speed_scale() -> f32 {
             .map(|v| v.clamp(0.0, 1.0))
             .unwrap_or(0.0)
     })
+}
+
+pub(crate) fn paradox_boost_scale() -> f32 {
+    static W: OnceLock<f32> = OnceLock::new();
+    *W.get_or_init(|| {
+        std::env::var("POKE_ENGINE_PARADOX_BOOST_SCALE")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 2.0))
+            .unwrap_or(0.0)
+    })
+}
+
+pub(crate) fn taunt_eval_weight() -> f32 {
+    static W: OnceLock<f32> = OnceLock::new();
+    *W.get_or_init(|| {
+        std::env::var("POKE_ENGINE_TAUNT_EVAL")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(-40.0, 0.0))
+            .unwrap_or(0.0)
+    })
+}
+
+pub(crate) fn encore_eval_weight() -> f32 {
+    static W: OnceLock<f32> = OnceLock::new();
+    *W.get_or_init(|| {
+        std::env::var("POKE_ENGINE_ENCORE_EVAL")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(-40.0, 0.0))
+            .unwrap_or(0.0)
+    })
+}
+
+pub fn evaluate_paradox_boost_with_scale(
+    side: &Side,
+    opp_side: &Side,
+    pokemon: &Pokemon,
+    scale: f32,
+) -> f32 {
+    if scale <= 0.0 {
+        return 0.0;
+    }
+    let opp_active = opp_side.get_active_immutable();
+    let walled = if walled_by_active_immunity(pokemon, opp_active) {
+        0.0
+    } else {
+        1.0
+    };
+    let (uses_atk, uses_spa) = attacking_category_usage(pokemon, side);
+    let (off_unaware_scale, def_unaware_scale) =
+        active_unaware_boost_scales(side, pokemon, opp_side);
+    let mut bonus = 0.0;
+    if side
+        .volatile_statuses
+        .contains(&PokemonVolatileStatus::PROTOSYNTHESISATK)
+        || side
+            .volatile_statuses
+            .contains(&PokemonVolatileStatus::QUARKDRIVEATK)
+    {
+        if uses_atk {
+            bonus += 0.60 * POKEMON_ATTACK_BOOST * walled * off_unaware_scale;
+        }
+    }
+    if side
+        .volatile_statuses
+        .contains(&PokemonVolatileStatus::PROTOSYNTHESISSPA)
+        || side
+            .volatile_statuses
+            .contains(&PokemonVolatileStatus::QUARKDRIVESPA)
+    {
+        if uses_spa {
+            bonus += 0.60 * POKEMON_SPECIAL_ATTACK_BOOST * walled * off_unaware_scale;
+        }
+    }
+    if side
+        .volatile_statuses
+        .contains(&PokemonVolatileStatus::PROTOSYNTHESISDEF)
+        || side
+            .volatile_statuses
+            .contains(&PokemonVolatileStatus::QUARKDRIVEDEF)
+    {
+        let ignore_mult = if opp_ignores_def_boosts(opp_active, pokemon) {
+            0.25
+        } else {
+            1.0
+        };
+        bonus += 0.60 * POKEMON_DEFENSE_BOOST * walled * def_unaware_scale * ignore_mult;
+    }
+    if side
+        .volatile_statuses
+        .contains(&PokemonVolatileStatus::PROTOSYNTHESISSPD)
+        || side
+            .volatile_statuses
+            .contains(&PokemonVolatileStatus::QUARKDRIVESPD)
+    {
+        let ignore_mult = if opp_ignores_spd_boosts(opp_active, pokemon) {
+            0.25
+        } else {
+            1.0
+        };
+        bonus += 0.60 * POKEMON_SPECIAL_DEFENSE_BOOST * walled * def_unaware_scale * ignore_mult;
+    }
+    if side
+        .volatile_statuses
+        .contains(&PokemonVolatileStatus::PROTOSYNTHESISSPE)
+        || side
+            .volatile_statuses
+            .contains(&PokemonVolatileStatus::QUARKDRIVESPE)
+    {
+        bonus += 1.00 * POKEMON_SPEED_BOOST * walled;
+    }
+    scale * bonus
+}
+
+pub fn evaluate_taunt_with_weight(side: &Side, pokemon: &Pokemon, weight: f32) -> f32 {
+    if weight >= 0.0 || !side.volatile_statuses.contains(&PokemonVolatileStatus::TAUNT) {
+        return 0.0;
+    }
+    let mut total: i32 = 0;
+    let mut status_w: f32 = 0.0;
+    for mv in pokemon.moves.into_iter() {
+        if mv.id == Choices::NONE || mv.pp <= 0 {
+            continue;
+        }
+        total += 1;
+        if is_recovery_move(mv.id) && pokemon.hp < pokemon.maxhp {
+            status_w += 1.5;
+        } else if mv.choice.category == MoveCategory::Status {
+            status_w += 1.0;
+        }
+    }
+    if total == 0 {
+        return 0.0;
+    }
+    weight * (status_w / total as f32).clamp(0.0, 1.0)
+}
+
+pub fn evaluate_encore_with_weight(
+    side: &Side,
+    opp_side: &Side,
+    pokemon: &Pokemon,
+    weight: f32,
+) -> f32 {
+    if weight >= 0.0 || !side.volatile_statuses.contains(&PokemonVolatileStatus::ENCORE) {
+        return 0.0;
+    }
+    match &side.last_used_move {
+        LastUsedMove::Move(mv_idx) => {
+            let mv = &pokemon.moves[mv_idx];
+            if mv.id == Choices::NONE
+                || mv.pp <= 0
+                || mv.choice.category == MoveCategory::Status
+                || !move_hits_defender(pokemon, opp_side.get_active_immutable(), mv)
+            {
+                weight
+            } else {
+                0.35 * weight
+            }
+        }
+        _ => 0.5 * weight,
+    }
 }
 
 pub fn speed_relevance_with_scale(pokemon: &Pokemon, scale: f32) -> f32 {
@@ -1102,6 +1268,14 @@ fn evaluate_side(side: &Side, opp_side: &Side) -> f32 {
                 }
 
                 score += evaluate_active_boosts(side, opp_side, pkmn);
+                score += evaluate_paradox_boost_with_scale(
+                    side,
+                    opp_side,
+                    pkmn,
+                    paradox_boost_scale(),
+                );
+                score += evaluate_taunt_with_weight(side, pkmn, taunt_eval_weight());
+                score += evaluate_encore_with_weight(side, opp_side, pkmn, encore_eval_weight());
             }
         }
         if pkmn.terastallized {
@@ -1972,5 +2146,143 @@ mod bucket_b_lever_tests {
         assert!((speed_relevance_with_scale(&p, 1.0) - 1.0).abs() < 1e-4);
         p.speed = 400;
         assert!((speed_relevance_with_scale(&p, 1.0) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn paradox_boost_eval_respects_category_unaware_and_speed() {
+        let mut side = Side::default();
+        let mut opp = Side::default();
+        opp.get_active().hp = 300;
+        opp.get_active().maxhp = 300;
+        let a = side.get_active();
+        a.hp = 300;
+        a.maxhp = 300;
+        a.moves.m0.id = Choices::EARTHQUAKE;
+        a.moves.m0.choice.category = MoveCategory::Physical;
+        a.moves.m0.choice.move_type = PokemonType::GROUND;
+        a.moves.m0.pp = 16;
+
+        // Off-category SpA paradox boost yields 0 for a physical attacker
+        side.volatile_statuses
+            .insert(PokemonVolatileStatus::PROTOSYNTHESISSPA);
+        assert_eq!(
+            evaluate_paradox_boost_with_scale(&side, &opp, side.get_active_immutable(), 1.0),
+            0.0
+        );
+        side.volatile_statuses
+            .remove(&PokemonVolatileStatus::PROTOSYNTHESISSPA);
+
+        // Matching Atk paradox boost gives 0.60 * 30.0 = 18.0
+        side.volatile_statuses
+            .insert(PokemonVolatileStatus::PROTOSYNTHESISATK);
+        let atk_score =
+            evaluate_paradox_boost_with_scale(&side, &opp, side.get_active_immutable(), 1.0);
+        assert!((atk_score - 18.0).abs() < 1e-4, "got {}", atk_score);
+        assert_eq!(
+            evaluate_paradox_boost_with_scale(&side, &opp, side.get_active_immutable(), 0.0),
+            0.0
+        );
+
+        // Unaware opponent discounts offensive paradox boost
+        opp.get_active().ability = Abilities::UNAWARE;
+        let unaware_score =
+            evaluate_paradox_boost_with_scale(&side, &opp, side.get_active_immutable(), 1.0);
+        assert!(unaware_score < atk_score, "got {}", unaware_score);
+
+        // Speed paradox boost is full 1.00 * 30.0 = 30.0 (not Unaware-discounted)
+        side.volatile_statuses
+            .remove(&PokemonVolatileStatus::PROTOSYNTHESISATK);
+        side.volatile_statuses
+            .insert(PokemonVolatileStatus::QUARKDRIVESPE);
+        let spe_score =
+            evaluate_paradox_boost_with_scale(&side, &opp, side.get_active_immutable(), 1.0);
+        assert!((spe_score - 30.0).abs() < 1e-4, "got {}", spe_score);
+    }
+
+    #[test]
+    fn taunt_eval_scales_with_status_move_fraction() {
+        let mut side = Side::default();
+        let a = side.get_active();
+        a.hp = 200;
+        a.maxhp = 400;
+        a.moves.m0.id = Choices::RECOVER;
+        a.moves.m0.choice.category = MoveCategory::Status;
+        a.moves.m0.pp = 8;
+        a.moves.m1.id = Choices::TOXIC;
+        a.moves.m1.choice.category = MoveCategory::Status;
+        a.moves.m1.pp = 16;
+        a.moves.m2.id = Choices::EARTHQUAKE;
+        a.moves.m2.choice.category = MoveCategory::Physical;
+        a.moves.m2.pp = 16;
+        a.moves.m3.id = Choices::HAZE;
+        a.moves.m3.choice.category = MoveCategory::Status;
+        a.moves.m3.pp = 32;
+
+        // Without TAUNT volatile => 0.0
+        assert_eq!(
+            evaluate_taunt_with_weight(&side, side.get_active_immutable(), -18.0),
+            0.0
+        );
+        // With TAUNT: (1.5 + 1.0 + 0.0 + 1.0) / 4 = 0.875 * -18.0 = -15.75
+        side.volatile_statuses.insert(PokemonVolatileStatus::TAUNT);
+        let got = evaluate_taunt_with_weight(&side, side.get_active_immutable(), -18.0);
+        assert!((got - (-15.75)).abs() < 1e-4, "got {}", got);
+        assert_eq!(
+            evaluate_taunt_with_weight(&side, side.get_active_immutable(), 0.0),
+            0.0
+        );
+    }
+
+    #[test]
+    fn encore_eval_penalizes_status_and_immune_locks_more_than_attacks() {
+        use crate::state::PokemonMoveIndex;
+
+        let mut side = Side::default();
+        let mut opp = Side::default();
+        opp.get_active().hp = 300;
+        opp.get_active().maxhp = 300;
+        opp.get_active().types = (PokemonType::FLYING, PokemonType::TYPELESS);
+        let a = side.get_active();
+        a.hp = 300;
+        a.maxhp = 300;
+        a.moves.m0.id = Choices::CURSE;
+        a.moves.m0.choice.category = MoveCategory::Status;
+        a.moves.m0.pp = 16;
+        a.moves.m1.id = Choices::EARTHQUAKE;
+        a.moves.m1.choice.category = MoveCategory::Physical;
+        a.moves.m1.choice.move_type = PokemonType::GROUND;
+        a.moves.m1.pp = 16;
+        a.moves.m2.id = Choices::WATERFALL;
+        a.moves.m2.choice.category = MoveCategory::Physical;
+        a.moves.m2.choice.move_type = PokemonType::WATER;
+        a.moves.m2.pp = 16;
+
+        // Without ENCORE => 0.0
+        side.last_used_move = LastUsedMove::Move(PokemonMoveIndex::M0);
+        assert_eq!(
+            evaluate_encore_with_weight(&side, &opp, side.get_active_immutable(), -15.0),
+            0.0
+        );
+        side.volatile_statuses.insert(PokemonVolatileStatus::ENCORE);
+
+        // Status lock => full weight (-15.0)
+        assert_eq!(
+            evaluate_encore_with_weight(&side, &opp, side.get_active_immutable(), -15.0),
+            -15.0
+        );
+        // Immune attack lock (EQ vs Flying) => full weight (-15.0)
+        side.last_used_move = LastUsedMove::Move(PokemonMoveIndex::M1);
+        assert_eq!(
+            evaluate_encore_with_weight(&side, &opp, side.get_active_immutable(), -15.0),
+            -15.0
+        );
+        // Hitting attack lock (Waterfall vs Flying) => 0.35 * -15.0 = -5.25
+        side.last_used_move = LastUsedMove::Move(PokemonMoveIndex::M2);
+        let hit_pen = evaluate_encore_with_weight(&side, &opp, side.get_active_immutable(), -15.0);
+        assert!((hit_pen - (-5.25)).abs() < 1e-4, "got {}", hit_pen);
+        // Non-move last used => 0.5 * -15.0 = -7.5
+        side.last_used_move = LastUsedMove::None;
+        let none_pen = evaluate_encore_with_weight(&side, &opp, side.get_active_immutable(), -15.0);
+        assert!((none_pen - (-7.5)).abs() < 1e-4, "got {}", none_pen);
     }
 }
