@@ -198,6 +198,7 @@ define_enum_with_from_str! {
         GLAIVERUSH,
         GRUDGE,
         HEALBLOCK,
+        HEALBLOCK2,
         HELPINGHAND,
         ICEBURN,
         IMPRISON,
@@ -628,6 +629,31 @@ impl Pokemon {
                 self.id == PokemonName::OGERPONWELLSPRING
                     || self.id == PokemonName::OGERPONWELLSPRINGTERA
             }
+            Items::BOOSTERENERGY => matches!(
+                self.id,
+                PokemonName::GREATTUSK
+                    | PokemonName::SCREAMTAIL
+                    | PokemonName::BRUTEBONNET
+                    | PokemonName::FLUTTERMANE
+                    | PokemonName::SLITHERWING
+                    | PokemonName::SANDYSHOCKS
+                    | PokemonName::IRONTREADS
+                    | PokemonName::IRONBUNDLE
+                    | PokemonName::IRONHANDS
+                    | PokemonName::IRONJUGULIS
+                    | PokemonName::IRONMOTH
+                    | PokemonName::IRONTHORNS
+                    | PokemonName::ROARINGMOON
+                    | PokemonName::IRONVALIANT
+                    | PokemonName::KORAIDON
+                    | PokemonName::MIRAIDON
+                    | PokemonName::WALKINGWAKE
+                    | PokemonName::IRONLEAVES
+                    | PokemonName::GOUGINGFIRE
+                    | PokemonName::RAGINGBOLT
+                    | PokemonName::IRONBOULDER
+                    | PokemonName::IRONCROWN
+            ),
             Items::VENUSAURITE
             | Items::CHARIZARDITEX
             | Items::CHARIZARDITEY
@@ -988,15 +1014,16 @@ impl Side {
     }
 
     pub fn calculate_highest_stat(&self) -> PokemonBoostableStat {
+        // Protosynthesis, Quark Drive, and Beast Boost ignore stat stages in Gen 9.
+        let active = self.get_active_immutable();
         let mut highest_stat = PokemonBoostableStat::Attack;
-        let mut highest_stat_value = self.calculate_boosted_stat(PokemonBoostableStat::Attack);
-        for stat in [
-            PokemonBoostableStat::Defense,
-            PokemonBoostableStat::SpecialAttack,
-            PokemonBoostableStat::SpecialDefense,
-            PokemonBoostableStat::Speed,
+        let mut highest_stat_value = active.attack;
+        for (stat, stat_value) in [
+            (PokemonBoostableStat::Defense, active.defense),
+            (PokemonBoostableStat::SpecialAttack, active.special_attack),
+            (PokemonBoostableStat::SpecialDefense, active.special_defense),
+            (PokemonBoostableStat::Speed, active.speed),
         ] {
-            let stat_value = self.calculate_boosted_stat(stat);
             if stat_value > highest_stat_value {
                 highest_stat = stat;
                 highest_stat_value = stat_value;
@@ -1513,6 +1540,45 @@ impl State {
                     side.volatile_status_durations.taunt = 0;
                     false
                 }
+                PokemonVolatileStatus::CONFUSION => {
+                    if side.volatile_status_durations.confusion != 0 {
+                        instructions.push(Instruction::ChangeVolatileStatusDuration(
+                            ChangeVolatileStatusDurationInstruction {
+                                side_ref: *side_ref,
+                                volatile_status: *pkmn_volatile_status,
+                                amount: -1 * side.volatile_status_durations.confusion,
+                            },
+                        ));
+                        side.volatile_status_durations.confusion = 0;
+                    }
+                    false
+                }
+                PokemonVolatileStatus::ENCORE => {
+                    if side.volatile_status_durations.encore != 0 {
+                        instructions.push(Instruction::ChangeVolatileStatusDuration(
+                            ChangeVolatileStatusDurationInstruction {
+                                side_ref: *side_ref,
+                                volatile_status: *pkmn_volatile_status,
+                                amount: -1 * side.volatile_status_durations.encore,
+                            },
+                        ));
+                        side.volatile_status_durations.encore = 0;
+                    }
+                    false
+                }
+                PokemonVolatileStatus::SLOWSTART => {
+                    if side.volatile_status_durations.slowstart != 0 {
+                        instructions.push(Instruction::ChangeVolatileStatusDuration(
+                            ChangeVolatileStatusDurationInstruction {
+                                side_ref: *side_ref,
+                                volatile_status: *pkmn_volatile_status,
+                                amount: -1 * side.volatile_status_durations.slowstart,
+                            },
+                        ));
+                        side.volatile_status_durations.slowstart = 0;
+                    }
+                    false
+                }
                 _ => false,
             };
 
@@ -1543,17 +1609,22 @@ impl State {
         }
     }
 
-    pub fn get_weather(&self) -> Weather {
-        if self.weather.turns_remaining == 0 {
-            return Weather::NONE;
-        }
+    pub fn air_lock_active(&self) -> bool {
         let s1_active = self.side_one.get_active_immutable();
         let s2_active = self.side_two.get_active_immutable();
-        if s1_active.ability == Abilities::AIRLOCK
+        if s1_active.ability == Abilities::NEUTRALIZINGGAS
+            || s2_active.ability == Abilities::NEUTRALIZINGGAS
+        {
+            return false;
+        }
+        s1_active.ability == Abilities::AIRLOCK
             || s1_active.ability == Abilities::CLOUDNINE
             || s2_active.ability == Abilities::AIRLOCK
             || s2_active.ability == Abilities::CLOUDNINE
-        {
+    }
+
+    pub fn get_weather(&self) -> Weather {
+        if self.weather.turns_remaining == 0 || self.air_lock_active() {
             Weather::NONE
         } else {
             self.weather.weather_type
@@ -1561,13 +1632,7 @@ impl State {
     }
 
     pub fn weather_is_active(&self, weather: &Weather) -> bool {
-        let s1_active = self.side_one.get_active_immutable();
-        let s2_active = self.side_two.get_active_immutable();
-        &self.weather.weather_type == weather
-            && s1_active.ability != Abilities::AIRLOCK
-            && s1_active.ability != Abilities::CLOUDNINE
-            && s2_active.ability != Abilities::AIRLOCK
-            && s2_active.ability != Abilities::CLOUDNINE
+        &self.weather.weather_type == weather && !self.air_lock_active()
     }
 
     fn _state_contains_any_move(&self, moves: &[Choices]) -> bool {

@@ -61,11 +61,11 @@ const SALT_CURE_WATER_STEEL: f32 = -40.0;
 const SUBSTITUTE: f32 = 75.0;
 const CONFUSION: f32 = -20.0;
 
-const REFLECT: f32 = 20.0;
-const LIGHT_SCREEN: f32 = 20.0;
+const REFLECT: f32 = 25.0;
+const LIGHT_SCREEN: f32 = 25.0;
 const AURORA_VEIL: f32 = 40.0;
 const SAFE_GUARD: f32 = 5.0;
-const TAILWIND: f32 = 7.0;
+const TAILWIND: f32 = 20.0;
 const HEALING_WISH: f32 = 30.0;
 const WISH: f32 = 25.0;
 
@@ -682,8 +682,13 @@ fn has_recovery_move(pokemon: &Pokemon) -> bool {
     false
 }
 
+#[cfg(test)]
 fn evaluate_salt_cure(pokemon: &Pokemon) -> f32 {
-    if pokemon.ability == Abilities::MAGICGUARD {
+    evaluate_salt_cure_with_gas(pokemon, false)
+}
+
+fn evaluate_salt_cure_with_gas(pokemon: &Pokemon, gas_active: bool) -> f32 {
+    if !gas_active && pokemon.ability == Abilities::MAGICGUARD {
         return 0.0;
     }
     let base = if pokemon.has_type(&PokemonType::WATER) || pokemon.has_type(&PokemonType::STEEL) {
@@ -691,7 +696,8 @@ fn evaluate_salt_cure(pokemon: &Pokemon) -> f32 {
     } else {
         SALT_CURE
     };
-    if pokemon.ability == Abilities::POISONHEAL
+    if !gas_active
+        && pokemon.ability == Abilities::POISONHEAL
         && matches!(pokemon.status, PokemonStatus::POISON | PokemonStatus::TOXIC)
     {
         base * 0.25
@@ -1252,7 +1258,9 @@ fn evaluate_side(side: &Side, opp_side: &Side) -> f32 {
                     .volatile_statuses
                     .contains(&PokemonVolatileStatus::SALTCURE)
                 {
-                    score += evaluate_salt_cure(pkmn);
+                    let gas_active = pkmn.ability == Abilities::NEUTRALIZINGGAS
+                        || opp_side.get_active_immutable().ability == Abilities::NEUTRALIZINGGAS;
+                    score += evaluate_salt_cure_with_gas(pkmn, gas_active);
                 }
                 if side
                     .volatile_statuses
@@ -1291,11 +1299,19 @@ fn evaluate_side(side: &Side, opp_side: &Side) -> f32 {
         score += pen;
     }
 
-    score += side.side_conditions.reflect as f32 * REFLECT;
-    score += side.side_conditions.light_screen as f32 * LIGHT_SCREEN;
-    score += side.side_conditions.aurora_veil as f32 * AURORA_VEIL;
+    if side.side_conditions.reflect > 0 {
+        score += REFLECT;
+    }
+    if side.side_conditions.light_screen > 0 {
+        score += LIGHT_SCREEN;
+    }
+    if side.side_conditions.aurora_veil > 0 {
+        score += AURORA_VEIL;
+    }
     score += side.side_conditions.safeguard as f32 * SAFE_GUARD;
-    score += side.side_conditions.tailwind as f32 * TAILWIND;
+    if side.side_conditions.tailwind > 0 {
+        score += TAILWIND;
+    }
     score += side.side_conditions.healing_wish as f32 * HEALING_WISH;
     score += evaluate_wish(side);
     score += evaluate_regen_pivot_with_scale(side, opp_side, regen_pivot_eval_scale());

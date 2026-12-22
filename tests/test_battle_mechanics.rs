@@ -1780,6 +1780,11 @@ fn test_gen9_battlebond_boost() {
                 side_ref: SideReference::SideTwo,
                 damage_amount: 1,
             }),
+            Instruction::ToggleOncePerBattleAbilityUsed(
+                ToggleOncePerBattleAbilityUsedInstruction {
+                    side_ref: SideReference::SideOne,
+                },
+            ),
             Instruction::Boost(BoostInstruction {
                 side_ref: SideReference::SideOne,
                 stat: PokemonBoostableStat::Attack,
@@ -1821,6 +1826,11 @@ fn test_battlebond_gen9_does_not_overboost() {
                 side_ref: SideReference::SideTwo,
                 damage_amount: 1,
             }),
+            Instruction::ToggleOncePerBattleAbilityUsed(
+                ToggleOncePerBattleAbilityUsedInstruction {
+                    side_ref: SideReference::SideOne,
+                },
+            ),
             Instruction::Boost(BoostInstruction {
                 side_ref: SideReference::SideOne,
                 stat: PokemonBoostableStat::SpecialAttack,
@@ -2958,6 +2968,16 @@ fn test_outrage_fatigue_causing_confusion() {
             Instruction::ApplyVolatileStatus(ApplyVolatileStatusInstruction {
                 side_ref: SideReference::SideOne,
                 volatile_status: PokemonVolatileStatus::CONFUSION,
+            }),
+            Instruction::ChangeVolatileStatusDuration(ChangeVolatileStatusDurationInstruction {
+                side_ref: SideReference::SideOne,
+                volatile_status: PokemonVolatileStatus::CONFUSION,
+                amount: 3,
+            }),
+            Instruction::ChangeVolatileStatusDuration(ChangeVolatileStatusDurationInstruction {
+                side_ref: SideReference::SideOne,
+                volatile_status: PokemonVolatileStatus::CONFUSION,
+                amount: -1,
             }),
         ],
     }];
@@ -5432,14 +5452,6 @@ fn test_sitrus_berry_activate_after_taking_damage_when_faster() {
     let expected_instructions = vec![StateInstructions {
         percentage: 100.0,
         instruction_list: vec![
-            Instruction::Damage(DamageInstruction {
-                side_ref: SideReference::SideTwo,
-                damage_amount: 48,
-            }),
-            Instruction::Damage(DamageInstruction {
-                side_ref: SideReference::SideOne,
-                damage_amount: 48,
-            }),
             Instruction::Heal(HealInstruction {
                 side_ref: SideReference::SideOne,
                 heal_amount: 25,
@@ -5448,6 +5460,14 @@ fn test_sitrus_berry_activate_after_taking_damage_when_faster() {
                 side_ref: SideReference::SideOne,
                 current_item: Items::SITRUSBERRY,
                 new_item: Items::NONE,
+            }),
+            Instruction::Damage(DamageInstruction {
+                side_ref: SideReference::SideTwo,
+                damage_amount: 48,
+            }),
+            Instruction::Damage(DamageInstruction {
+                side_ref: SideReference::SideOne,
+                damage_amount: 48,
             }),
         ],
     }];
@@ -11000,10 +11020,6 @@ fn test_guaranteed_to_stay_asleep_sleeptalk_move_when_not_rested() {
                     pokemon_index: PokemonIndex::P0,
                     new_turns: 1,
                     previous_turns: 0,
-                }),
-                Instruction::ApplyVolatileStatus(ApplyVolatileStatusInstruction {
-                    side_ref: SideReference::SideOne,
-                    volatile_status: PokemonVolatileStatus::CURSE,
                 }),
                 Instruction::Boost(BoostInstruction {
                     side_ref: SideReference::SideOne,
@@ -21001,6 +21017,14 @@ fn test_healblock_prevents_drainpunch() {
                 side_ref: SideReference::SideOne,
                 volatile_status: PokemonVolatileStatus::HEALBLOCK,
             }),
+            Instruction::ApplyVolatileStatus(ApplyVolatileStatusInstruction {
+                side_ref: SideReference::SideOne,
+                volatile_status: PokemonVolatileStatus::HEALBLOCK2,
+            }),
+            Instruction::RemoveVolatileStatus(RemoveVolatileStatusInstruction {
+                side_ref: SideReference::SideOne,
+                volatile_status: PokemonVolatileStatus::HEALBLOCK2,
+            }),
         ],
     }];
     assert_eq!(expected_instructions, vec_of_instructions);
@@ -21026,6 +21050,14 @@ fn test_healblock_prevents_synthesis() {
             Instruction::ApplyVolatileStatus(ApplyVolatileStatusInstruction {
                 side_ref: SideReference::SideOne,
                 volatile_status: PokemonVolatileStatus::HEALBLOCK,
+            }),
+            Instruction::ApplyVolatileStatus(ApplyVolatileStatusInstruction {
+                side_ref: SideReference::SideOne,
+                volatile_status: PokemonVolatileStatus::HEALBLOCK2,
+            }),
+            Instruction::RemoveVolatileStatus(RemoveVolatileStatusInstruction {
+                side_ref: SideReference::SideOne,
+                volatile_status: PokemonVolatileStatus::HEALBLOCK2,
             }),
         ],
     }];
@@ -21053,9 +21085,17 @@ fn test_healblock_does_not_prevent_tackle() {
                 side_ref: SideReference::SideOne,
                 volatile_status: PokemonVolatileStatus::HEALBLOCK,
             }),
+            Instruction::ApplyVolatileStatus(ApplyVolatileStatusInstruction {
+                side_ref: SideReference::SideOne,
+                volatile_status: PokemonVolatileStatus::HEALBLOCK2,
+            }),
             Instruction::Damage(DamageInstruction {
                 side_ref: SideReference::SideTwo,
                 damage_amount: 48,
+            }),
+            Instruction::RemoveVolatileStatus(RemoveVolatileStatusInstruction {
+                side_ref: SideReference::SideOne,
+                volatile_status: PokemonVolatileStatus::HEALBLOCK2,
             }),
         ],
     }];
@@ -22483,10 +22523,6 @@ fn test_sleeptalk_when_asleep_and_rest_turns_active() {
                 }),
                 Instruction::DecrementRestTurns(DecrementRestTurnsInstruction {
                     side_ref: SideReference::SideOne,
-                }),
-                Instruction::ApplyVolatileStatus(ApplyVolatileStatusInstruction {
-                    side_ref: SideReference::SideOne,
-                    volatile_status: PokemonVolatileStatus::CURSE,
                 }),
                 Instruction::Boost(BoostInstruction {
                     side_ref: SideReference::SideOne,

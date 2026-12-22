@@ -108,6 +108,7 @@ pub fn is_tera_shell_active(
     choice: &Choice,
 ) -> bool {
     defender.ability == Abilities::TERASHELL
+        && attacker.ability != Abilities::NEUTRALIZINGGAS
         && defender.hp == defender.maxhp
         && defender.maxhp > 0
         && choice.category != MoveCategory::Status
@@ -256,11 +257,12 @@ fn stab_modifier(choice: &Choice, active_pkmn: &Pokemon) -> f32 {
 }
 
 // guts ignores the burn, as does facade from gen6
-fn burn_modifier(choice: &Choice, attacker: &Pokemon) -> f32 {
+fn burn_modifier(choice: &Choice, attacker: &Pokemon, gas_active: bool) -> f32 {
+    let has_guts = attacker.ability == Abilities::GUTS && !gas_active;
     #[cfg(not(any(feature = "gen4", feature = "gen5")))]
     if attacker.status == PokemonStatus::BURN
         && choice.category == MoveCategory::Physical
-        && attacker.ability != Abilities::GUTS
+        && !has_guts
         && choice.move_id != Choices::FACADE
     {
         return 0.5;
@@ -269,7 +271,7 @@ fn burn_modifier(choice: &Choice, attacker: &Pokemon) -> f32 {
     #[cfg(any(feature = "gen4", feature = "gen5"))]
     if attacker.status == PokemonStatus::BURN
         && choice.category == MoveCategory::Physical
-        && attacker.ability != Abilities::GUTS
+        && !has_guts
     {
         return 0.5;
     }
@@ -337,8 +339,15 @@ fn volatile_status_modifier(choice: &Choice, attacking_side: &Side, defending_si
     if atk.contains(&PokemonVolatileStatus::CHARGE) && choice.move_type == PokemonType::ELECTRIC {
         modifier *= 2.0;
     }
-    if (atk.contains(&PokemonVolatileStatus::PROTOSYNTHESISATK)
-        || atk.contains(&PokemonVolatileStatus::QUARKDRIVEATK))
+    if choice.move_id == Choices::BODYPRESS {
+        if atk.contains(&PokemonVolatileStatus::PROTOSYNTHESISDEF)
+            || atk.contains(&PokemonVolatileStatus::QUARKDRIVEDEF)
+        {
+            modifier *= 1.3;
+        }
+    } else if choice.move_id != Choices::FOULPLAY
+        && (atk.contains(&PokemonVolatileStatus::PROTOSYNTHESISATK)
+            || atk.contains(&PokemonVolatileStatus::QUARKDRIVEATK))
         && choice.category == MoveCategory::Physical
     {
         modifier *= 1.3;
@@ -372,15 +381,20 @@ fn volatile_status_modifier(choice: &Choice, attacking_side: &Side, defending_si
     if def.contains(&PokemonVolatileStatus::GLAIVERUSH) {
         modifier *= 2.0;
     }
+    let targets_def = choice.category == MoveCategory::Physical
+        || matches!(
+            choice.move_id,
+            Choices::PSYSHOCK | Choices::PSYSTRIKE | Choices::SECRETSWORD
+        );
     if (def.contains(&PokemonVolatileStatus::PROTOSYNTHESISDEF)
         || def.contains(&PokemonVolatileStatus::QUARKDRIVEDEF))
-        && choice.category == MoveCategory::Physical
+        && targets_def
     {
         modifier /= 1.3;
     }
     if (def.contains(&PokemonVolatileStatus::PROTOSYNTHESISSPD)
         || def.contains(&PokemonVolatileStatus::QUARKDRIVESPD))
-        && choice.category == MoveCategory::Special
+        && !targets_def
     {
         modifier /= 1.3;
     }
@@ -446,12 +460,15 @@ fn get_attacking_and_defending_stats(
     // these apply to critical hits too: a crit only ignores the boosts that unaware would otherwise allow
     // only the attacker can ignore an ability (mold breaker, teravolt, sunsteel strike, ...),
     // so the defender's mold breaker never ignores the attacker's unaware
-    if defender.ability == Abilities::UNAWARE
+    let gas_active = attacker.ability == Abilities::NEUTRALIZINGGAS
+        || defender.ability == Abilities::NEUTRALIZINGGAS;
+    if !gas_active
+        && defender.ability == Abilities::UNAWARE
         && !ignores_target_ability(attacker, choice, &defender.ability)
     {
         should_calc_attacker_boost = false;
     }
-    if attacker.ability == Abilities::UNAWARE {
+    if !gas_active && attacker.ability == Abilities::UNAWARE {
         should_calc_defender_boost = false;
     }
     // these moves ignore the target's defensive boosts and drops
@@ -481,14 +498,16 @@ fn get_attacking_and_defending_stats(
 
             // checks for moves that change which stat is used for the attacking_stat
             if choice.move_id == Choices::FOULPLAY {
-                if should_calc_attacker_boost {
+                // Foul Play uses the target's Attack stat and boosts, so the attacker's Unaware
+                // ignores those boosts (not the defender's Unaware).
+                if should_calc_defender_boost {
                     attacking_final_stat =
                         defending_side.calculate_boosted_stat(PokemonBoostableStat::Attack);
                 } else {
                     attacking_final_stat = defender.attack;
                 }
                 // a crit only ignores negative boosts of the stat being used
-                if should_calc_attacker_boost && defending_side.attack_boost > 0 {
+                if should_calc_defender_boost && defending_side.attack_boost > 0 {
                     crit_attacking_stat =
                         defending_side.calculate_boosted_stat(PokemonBoostableStat::Attack);
                 } else {
@@ -653,16 +672,19 @@ fn common_pkmn_damage_calc(
     }
     damage_modifier *= type_eff;
 
-    if attacker.ability != Abilities::CLOUDNINE
-        && attacker.ability != Abilities::AIRLOCK
-        && defender.ability != Abilities::CLOUDNINE
-        && defender.ability != Abilities::AIRLOCK
+    let gas_active = attacker.ability == Abilities::NEUTRALIZINGGAS
+        || defender.ability == Abilities::NEUTRALIZINGGAS;
+    if gas_active
+        || (attacker.ability != Abilities::CLOUDNINE
+            && attacker.ability != Abilities::AIRLOCK
+            && defender.ability != Abilities::CLOUDNINE
+            && defender.ability != Abilities::AIRLOCK)
     {
         damage_modifier *= weather_modifier(&choice.move_type, weather);
     }
 
     damage_modifier *= stab_modifier(choice, &attacker);
-    damage_modifier *= burn_modifier(&choice, &attacker);
+    damage_modifier *= burn_modifier(&choice, &attacker, gas_active);
     damage_modifier *= volatile_status_modifier(&choice, attacking_side, defending_side);
     damage_modifier *= terrain_modifier(terrain, attacker, defender, &choice);
 
@@ -692,8 +714,16 @@ pub fn calculate_damage(
     let attacker = attacking_side.get_active_immutable();
     let defender = defending_side.get_active_immutable();
 
-    let effective_weather = if attacker.ability == Abilities::MEGASOL {
+    let gas_active = attacker.ability == Abilities::NEUTRALIZINGGAS
+        || defender.ability == Abilities::NEUTRALIZINGGAS;
+    let effective_weather = if !gas_active && attacker.ability == Abilities::MEGASOL {
         Weather::SUN
+    } else if gas_active {
+        if state.weather.turns_remaining == 0 {
+            Weather::NONE
+        } else {
+            state.weather.weather_type
+        }
     } else {
         state.get_weather()
     };
@@ -721,7 +751,12 @@ pub fn calculate_damage(
         &state.terrain.terrain_type,
         choice,
     );
-    if attacker.ability != Abilities::INFILTRATOR {
+    let ignores_screens = (!gas_active && attacker.ability == Abilities::INFILTRATOR)
+        || matches!(
+            choice.move_id,
+            Choices::BRICKBREAK | Choices::PSYCHICFANGS | Choices::RAGINGBULL
+        );
+    if !ignores_screens {
         if defending_side.side_conditions.aurora_veil > 0 {
             damage *= 0.5
         } else if defending_side.side_conditions.reflect > 0
@@ -736,7 +771,7 @@ pub fn calculate_damage(
     }
 
     crit_damage *= CRIT_MULTIPLIER;
-    if attacker.ability == Abilities::SNIPER {
+    if !gas_active && attacker.ability == Abilities::SNIPER {
         crit_damage *= 1.5;
     }
 
@@ -779,7 +814,9 @@ pub fn calculate_futuresight_damage(
         &Terrain::NONE,
         MOVES.get(&Choices::FUTURESIGHT).unwrap(),
     );
-    if attacker.ability != Abilities::INFILTRATOR {
+    let gas_active = attacker.ability == Abilities::NEUTRALIZINGGAS
+        || defending_side.get_active_immutable().ability == Abilities::NEUTRALIZINGGAS;
+    if gas_active || attacker.ability != Abilities::INFILTRATOR {
         if defending_side.side_conditions.light_screen > 0 {
             damage *= 0.5
         }

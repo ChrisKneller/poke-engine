@@ -29,7 +29,9 @@ use crate::instruction::{DecrementPPInstruction, SetLastUsedMoveInstruction};
 use crate::pokemon::PokemonName;
 
 use super::damage_calc::calculate_futuresight_damage;
-use super::damage_calc::{calculate_damage, type_effectiveness_modifier, DamageRolls};
+use super::damage_calc::{
+    calculate_damage, is_tera_shell_active, type_effectiveness_modifier, DamageRolls,
+};
 use super::items::{
     item_before_move, item_end_of_turn, item_modify_attack_against, item_modify_attack_being_used,
     item_on_switch_in, Items,
@@ -477,7 +479,7 @@ fn generate_instructions_from_switch(
                 side,
                 &PokemonBoostableStat::Speed,
                 &-1,
-                &switching_side_ref,
+                &switching_side_ref.get_other_side(),
                 &switching_side_ref,
                 incoming_instructions,
             );
@@ -711,6 +713,36 @@ fn get_instructions_from_volatile_statuses(
         side.volatile_statuses
             .insert(volatile_status.volatile_status);
         incoming_instructions.instruction_list.push(ins);
+
+        if volatile_status.volatile_status == PokemonVolatileStatus::HEALBLOCK
+            && !side
+                .volatile_statuses
+                .contains(&PokemonVolatileStatus::HEALBLOCK2)
+        {
+            side.volatile_statuses
+                .insert(PokemonVolatileStatus::HEALBLOCK2);
+            incoming_instructions
+                .instruction_list
+                .push(Instruction::ApplyVolatileStatus(
+                    ApplyVolatileStatusInstruction {
+                        side_ref: target_side,
+                        volatile_status: PokemonVolatileStatus::HEALBLOCK2,
+                    },
+                ));
+        } else if volatile_status.volatile_status == PokemonVolatileStatus::CONFUSION
+            && side.volatile_status_durations.confusion == 0
+        {
+            side.volatile_status_durations.confusion = 3;
+            incoming_instructions.instruction_list.push(
+                Instruction::ChangeVolatileStatusDuration(
+                    ChangeVolatileStatusDurationInstruction {
+                        side_ref: target_side,
+                        volatile_status: PokemonVolatileStatus::CONFUSION,
+                        amount: 3,
+                    },
+                ),
+            );
+        }
     }
 }
 
@@ -797,8 +829,10 @@ fn immune_to_status_for_choice(
     let (target_side, attacking_side) = state.get_both_sides_immutable(target_side_ref);
     let target_pkmn = target_side.get_active_immutable();
     let attacking_pkmn = attacking_side.get_active_immutable();
-    let target_ability = if status_target == &MoveTarget::Opponent
-        && choice.is_some_and(|c| ignores_target_ability(attacking_pkmn, c, &target_pkmn.ability))
+    let target_ability = if attacking_pkmn.ability == Abilities::NEUTRALIZINGGAS
+        || target_pkmn.ability == Abilities::NEUTRALIZINGGAS
+        || (status_target == &MoveTarget::Opponent
+            && choice.is_some_and(|c| ignores_target_ability(attacking_pkmn, c, &target_pkmn.ability)))
     {
         Abilities::NONE
     } else {
@@ -1210,7 +1244,15 @@ fn get_instructions_from_heal(
         MoveTarget::User => target_side_ref = *attacking_side_reference,
     }
 
-    let target_pkmn = state.get_side(&target_side_ref).get_active();
+    let target_side = state.get_side(&target_side_ref);
+    if heal.amount > 0.0
+        && target_side
+            .volatile_statuses
+            .contains(&PokemonVolatileStatus::HEALBLOCK)
+    {
+        return;
+    }
+    let target_pkmn = target_side.get_active();
 
     let mut health_recovered = (heal.amount * target_pkmn.maxhp as f32) as i16;
     let final_health = target_pkmn.hp + health_recovered;
@@ -1254,11 +1296,17 @@ fn check_move_hit_or_miss(
 
     Otherwise, update the incoming instructions' percent_hit to reflect the chance of the move hitting
     */
-    let attacking_side = state.get_side(attacking_side_ref);
+    let (attacking_side, defending_side) = state.get_both_sides(attacking_side_ref);
     let attacking_pokemon = attacking_side.get_active_immutable();
 
-    let mut percent_hit =
-        ((choice.accuracy / 100.0) * boosted_accuracy(attacking_side.accuracy_boost)).min(1.0);
+    let mut percent_hit = if defending_side
+        .volatile_statuses
+        .contains(&PokemonVolatileStatus::GLAIVERUSH)
+    {
+        1.0
+    } else {
+        ((choice.accuracy / 100.0) * boosted_accuracy(attacking_side.accuracy_boost)).min(1.0)
+    };
     if Some((0, 0)) == damage {
         percent_hit = 0.0;
     }
@@ -1520,17 +1568,32 @@ fn generate_instructions_from_damage(
             let mut knocked_out = false;
             damage_dealt = cmp::min(calculated_damage, defending_pokemon.hp);
             if damage_dealt != 0 {
-                if has_endure
-                    || (((defending_pokemon.ability == Abilities::STURDY
-                        && !ignores_target_ability(
-                            attacking_pokemon,
-                            choice,
-                            &defending_pokemon.ability,
-                        ))
-                        || defending_pokemon.item == Items::FOCUSSASH)
-                        && defending_pokemon.maxhp == defending_pokemon.hp)
-                {
+                let gas_active = attacking_pokemon.ability == Abilities::NEUTRALIZINGGAS
+                    || defending_pokemon.ability == Abilities::NEUTRALIZINGGAS;
+                let full_hp_lethal =
+                    defending_pokemon.maxhp == defending_pokemon.hp && damage_dealt >= defending_pokemon.hp;
+                let sturdy_saves = full_hp_lethal
+                    && !gas_active
+                    && defending_pokemon.ability == Abilities::STURDY
+                    && !ignores_target_ability(
+                        attacking_pokemon,
+                        choice,
+                        &defending_pokemon.ability,
+                    );
+                let sash_saves = full_hp_lethal && defending_pokemon.item == Items::FOCUSSASH;
+                let endure_saves = has_endure && damage_dealt >= defending_pokemon.hp;
+                if endure_saves || sturdy_saves || sash_saves {
                     damage_dealt -= 1;
+                    if !endure_saves && !sturdy_saves && sash_saves {
+                        defending_pokemon.item = Items::NONE;
+                        incoming_instructions
+                            .instruction_list
+                            .push(Instruction::ChangeItem(ChangeItemInstruction {
+                                side_ref: attacking_side_ref.get_other_side(),
+                                current_item: Items::FOCUSSASH,
+                                new_item: Items::NONE,
+                            }));
+                    }
                 }
 
                 if damage_dealt >= defending_pokemon.hp {
@@ -1716,6 +1779,7 @@ fn terastallized_base_power_floor(
 
     if attacker.terastallized
         && choice.move_type == attacker.tera_type
+        && choice.base_power > 0.0
         && choice.base_power < 60.0
         && choice.priority <= 0
         && choice.multi_hit() == MultiHitMove::None
@@ -1732,16 +1796,42 @@ fn before_move(
     attacking_side: &SideReference,
     incoming_instructions: &mut StateInstructions,
 ) {
-    #[cfg(feature = "terastallization")]
-    terastallized_base_power_floor(state, choice, attacking_side);
-
     ability_before_move(state, choice, attacking_side, incoming_instructions);
     item_before_move(state, choice, attacking_side, incoming_instructions);
     choice_before_move(state, choice, attacking_side, incoming_instructions);
 
     modify_choice(state, choice, defender_choice, attacking_side);
 
+    let (sheer_force_will_trigger, technician_active) = {
+        let (atk_s, def_s) = state.get_both_sides_immutable(attacking_side);
+        let atk = atk_s.get_active_immutable();
+        let def = def_s.get_active_immutable();
+        let gas_active =
+            atk.ability == Abilities::NEUTRALIZINGGAS || def.ability == Abilities::NEUTRALIZINGGAS;
+        let boostable_volatile = choice.volatile_status.as_ref().is_some_and(|v| {
+            v.volatile_status != PokemonVolatileStatus::PARTIALLYTRAPPED
+                && v.volatile_status != PokemonVolatileStatus::LOCKEDMOVE
+                && v.volatile_status != PokemonVolatileStatus::SMACKDOWN
+        });
+        (
+            !gas_active
+                && atk.ability == Abilities::SHEERFORCE
+                && (choice.secondaries.is_some() || boostable_volatile),
+            !gas_active && atk.ability == Abilities::TECHNICIAN,
+        )
+    };
+
+    #[cfg(feature = "terastallization")]
+    if !technician_active {
+        terastallized_base_power_floor(state, choice, attacking_side);
+    }
+
     ability_modify_attack_being_used(state, choice, defender_choice, attacking_side);
+
+    #[cfg(feature = "terastallization")]
+    if technician_active {
+        terastallized_base_power_floor(state, choice, attacking_side);
+    }
 
     if state
         .get_side_immutable(&attacking_side.get_other_side())
@@ -1761,6 +1851,22 @@ fn before_move(
     ability_modify_attack_against(state, choice, defender_choice, attacking_side);
 
     item_modify_attack_being_used(state, choice, attacking_side);
+    if sheer_force_will_trigger
+        && state
+            .get_side_immutable(attacking_side)
+            .get_active_immutable()
+            .item
+            == Items::LIFEORB
+    {
+        if let Some(secondaries) = &mut choice.secondaries {
+            secondaries.retain(|s| {
+                !(s.target == MoveTarget::User && matches!(s.effect, Effect::Heal(h) if h < 0.0))
+            });
+            if secondaries.is_empty() {
+                choice.secondaries = None;
+            }
+        }
+    }
     item_modify_attack_against(state, choice, attacking_side);
 
     /*
@@ -2321,6 +2427,27 @@ pub fn generate_instructions_from_move(
         }
     }
 
+    let (
+        pre_move_defender_item,
+        pre_move_defender_hp,
+        pre_move_defender_maxhp,
+        pre_move_defender_ability,
+        pre_move_attacker_ability,
+        pre_move_tera_shell,
+    ) = {
+        let (atk_s, def_s) = state.get_both_sides_immutable(&attacking_side);
+        let atk = atk_s.get_active_immutable();
+        let def = def_s.get_active_immutable();
+        (
+            def.item,
+            def.hp,
+            def.maxhp,
+            def.ability,
+            atk.ability,
+            is_tera_shell_active(atk, def, def_s, choice),
+        )
+    };
+
     before_move(
         state,
         choice,
@@ -2505,24 +2632,79 @@ pub fn generate_instructions_from_move(
     let (attacker_side, defender_side) = state.get_both_sides(&attacking_side);
     let attacker_active = attacker_side.get_active_immutable();
     let defender_active = defender_side.get_active();
-    let defender_blocks_crit = (defender_active.ability == Abilities::BATTLEARMOR
-        || defender_active.ability == Abilities::SHELLARMOR)
+    let gas_active = attacker_active.ability == Abilities::NEUTRALIZINGGAS
+        || defender_active.ability == Abilities::NEUTRALIZINGGAS;
+    let defender_blocks_crit = !gas_active
+        && (defender_active.ability == Abilities::BATTLEARMOR
+            || defender_active.ability == Abilities::SHELLARMOR)
         && !ignores_target_ability(attacker_active, choice, &defender_active.ability);
+
+    // For multi-hit moves, Multiscale / Shadow Shield / resist berries halve Hit 1 only
+    // (Tera Shell halves ALL hits in Gen 9 and is handled in calculate_damage).
+    let halve_first_hit = hit_count > 1
+        && !pre_move_tera_shell
+        && ({
+            let multiscale_or_shadowshield = pre_move_defender_hp == pre_move_defender_maxhp
+                && matches!(
+                    pre_move_defender_ability,
+                    Abilities::MULTISCALE | Abilities::SHADOWSHIELD
+                )
+                && pre_move_attacker_ability != Abilities::NEUTRALIZINGGAS
+                && !ignores_target_ability(attacker_active, choice, &pre_move_defender_ability);
+            let resist_berry_consumed = pre_move_defender_item.is_resist_berry()
+                && defender_active.item != pre_move_defender_item;
+            multiscale_or_shadowshield || resist_berry_consumed
+        });
+
     let mut does_damage = false;
     let (mut branch_damage, mut regular_damage) = (0, 0);
     let mut branch_instructions: Option<StateInstructions> = None;
     if let Some((max_damage_dealt, max_crit_damage)) = damage {
         does_damage = true;
         let avg_damage_dealt = (max_damage_dealt as f32 * 0.925) as i16;
-        let min_damage_dealt = (max_damage_dealt as f32 * 0.85) as i16;
+        let total_damage_for_per_hit = |per_hit: i16| -> i32 {
+            let first = if halve_first_hit {
+                per_hit / 2
+            } else {
+                per_hit
+            };
+            first as i32 + (hit_count as i32 - 1) * per_hit as i32
+        };
+        let min_per_hit = (max_damage_dealt as f32 * 0.85) as i16;
+        let total_max_damage = total_damage_for_per_hit(max_damage_dealt);
+        let total_min_damage = total_damage_for_per_hit(min_per_hit);
+        let defender_hp = defender_active.hp as i32;
         if fixed_damage.is_some() {
             regular_damage = max_damage_dealt;
-        } else if branch_on_damage
-            && max_damage_dealt >= defender_active.hp
-            && min_damage_dealt < defender_active.hp
-        {
-            let (average_non_kill_damage, num_kill_rolls) =
-                compare_health_with_damage_multiples(max_damage_dealt, defender_active.hp);
+        } else if branch_on_damage && total_max_damage >= defender_hp && total_min_damage < defender_hp {
+            let (average_non_kill_damage, num_kill_rolls, kill_per_hit) = if hit_count == 1 {
+                let (avg_non_kill, n_kill) =
+                    compare_health_with_damage_multiples(max_damage_dealt, defender_active.hp);
+                (avg_non_kill, n_kill, defender_active.hp)
+            } else {
+                let mut n_kill: i16 = 0;
+                let mut non_kill_sum: i32 = 0;
+                let mut n_non_kill: i32 = 0;
+                let mut first_kill_per_hit: i16 = max_damage_dealt;
+                for roll in 85..=100 {
+                    let per_hit = (max_damage_dealt as f32 * (roll as f32 / 100.0)) as i16;
+                    if total_damage_for_per_hit(per_hit) >= defender_hp {
+                        if n_kill == 0 {
+                            first_kill_per_hit = per_hit;
+                        }
+                        n_kill += 1;
+                    } else {
+                        non_kill_sum += per_hit as i32;
+                        n_non_kill += 1;
+                    }
+                }
+                let avg_non_kill = if n_non_kill > 0 {
+                    (non_kill_sum / n_non_kill) as i16
+                } else {
+                    0
+                };
+                (avg_non_kill, n_kill, first_kill_per_hit)
+            };
 
             let crit_rate = if defender_blocks_crit {
                 0.0
@@ -2540,11 +2722,11 @@ pub fn generate_instructions_from_move(
             let mut branch_ins = incoming_instructions.clone();
             branch_ins.update_percentage(branch_chance);
             branch_instructions = Some(branch_ins);
-            branch_damage = defender_active.hp;
+            branch_damage = kill_per_hit;
 
             incoming_instructions.update_percentage(1.0 - branch_chance);
             regular_damage = average_non_kill_damage;
-        } else if branch_on_damage && max_damage_dealt < defender_active.hp {
+        } else if branch_on_damage && total_max_damage < defender_hp {
             let crit_rate = if defender_blocks_crit {
                 0.0
             } else if choice.move_id.guaranteed_crit() {
@@ -2573,6 +2755,7 @@ pub fn generate_instructions_from_move(
             attacking_side,
             incoming_instructions,
             hit_count,
+            halve_first_hit,
             does_damage,
             regular_damage,
             choice,
@@ -2592,6 +2775,7 @@ pub fn generate_instructions_from_move(
                 attacking_side,
                 branch_ins,
                 hit_count,
+                halve_first_hit,
                 does_damage,
                 branch_damage,
                 choice,
@@ -2621,36 +2805,50 @@ fn combine_duplicate_instructions(list_of_instructions: &mut Vec<StateInstructio
 }
 
 fn get_effective_speed(state: &State, side_reference: &SideReference) -> i16 {
-    let side = state.get_side_immutable(side_reference);
+    let (side, other_side) = state.get_both_sides_immutable(side_reference);
     let active_pkmn = side.get_active_immutable();
+    let other_active = other_side.get_active_immutable();
+    let gas_active = active_pkmn.ability == Abilities::NEUTRALIZINGGAS
+        || other_active.ability == Abilities::NEUTRALIZINGGAS;
+    let eff_weather = if state.air_lock_active() {
+        Weather::NONE
+    } else {
+        state.weather.weather_type
+    };
 
     let mut boosted_speed = side.calculate_boosted_stat(PokemonBoostableStat::Speed) as f32;
 
-    match state.weather.weather_type {
-        Weather::SUN | Weather::HARSHSUN if active_pkmn.ability == Abilities::CHLOROPHYLL => {
-            boosted_speed *= 2.0
+    if !gas_active {
+        match eff_weather {
+            Weather::SUN | Weather::HARSHSUN if active_pkmn.ability == Abilities::CHLOROPHYLL => {
+                boosted_speed *= 2.0
+            }
+            Weather::RAIN | Weather::HEAVYRAIN if active_pkmn.ability == Abilities::SWIFTSWIM => {
+                boosted_speed *= 2.0
+            }
+            Weather::SAND if active_pkmn.ability == Abilities::SANDRUSH => boosted_speed *= 2.0,
+            Weather::HAIL | Weather::SNOW if active_pkmn.ability == Abilities::SLUSHRUSH => {
+                boosted_speed *= 2.0
+            }
+            _ => {}
         }
-        Weather::RAIN | Weather::HEAVYRAIN if active_pkmn.ability == Abilities::SWIFTSWIM => {
-            boosted_speed *= 2.0
-        }
-        Weather::SAND if active_pkmn.ability == Abilities::SANDRUSH => boosted_speed *= 2.0,
-        Weather::HAIL if active_pkmn.ability == Abilities::SLUSHRUSH => boosted_speed *= 2.0,
-        _ => {}
-    }
 
-    match active_pkmn.ability {
-        Abilities::SURGESURFER if state.terrain.terrain_type == Terrain::ELECTRICTERRAIN => {
-            boosted_speed *= 2.0
+        match active_pkmn.ability {
+            Abilities::SURGESURFER if state.terrain.terrain_type == Terrain::ELECTRICTERRAIN => {
+                boosted_speed *= 2.0
+            }
+            Abilities::UNBURDEN
+                if side
+                    .volatile_statuses
+                    .contains(&PokemonVolatileStatus::UNBURDEN) =>
+            {
+                boosted_speed *= 2.0
+            }
+            Abilities::QUICKFEET if active_pkmn.status != PokemonStatus::NONE => {
+                boosted_speed *= 1.5
+            }
+            _ => {}
         }
-        Abilities::UNBURDEN
-            if side
-                .volatile_statuses
-                .contains(&PokemonVolatileStatus::UNBURDEN) =>
-        {
-            boosted_speed *= 2.0
-        }
-        Abilities::QUICKFEET if active_pkmn.status != PokemonStatus::NONE => boosted_speed *= 1.5,
-        _ => {}
     }
 
     if side
@@ -2680,7 +2878,8 @@ fn get_effective_speed(state: &State, side_reference: &SideReference) -> i16 {
         _ => {}
     }
 
-    if active_pkmn.status == PokemonStatus::PARALYZE && active_pkmn.ability != Abilities::QUICKFEET
+    if active_pkmn.status == PokemonStatus::PARALYZE
+        && (gas_active || active_pkmn.ability != Abilities::QUICKFEET)
     {
         boosted_speed *= PARALYSIS_SPEED_MULTIPLIER;
     }
@@ -2689,22 +2888,28 @@ fn get_effective_speed(state: &State, side_reference: &SideReference) -> i16 {
 }
 
 fn modify_choice_priority(state: &State, side_reference: &SideReference, choice: &mut Choice) {
-    let side = state.get_side_immutable(side_reference);
+    let (side, other_side) = state.get_both_sides_immutable(side_reference);
     let active_pkmn = side.get_active_immutable();
+    let other_active = other_side.get_active_immutable();
+    let gas_active = active_pkmn.ability == Abilities::NEUTRALIZINGGAS
+        || other_active.ability == Abilities::NEUTRALIZINGGAS;
 
     if choice.move_id == Choices::GRASSYGLIDE && state.terrain_is_active(&Terrain::GRASSYTERRAIN) {
         choice.priority += 1;
     }
 
-    match active_pkmn.ability {
-        Abilities::PRANKSTER if choice.category == MoveCategory::Status => choice.priority += 1,
-        Abilities::GALEWINGS
-            if choice.move_type == PokemonType::FLYING && active_pkmn.hp == active_pkmn.maxhp =>
-        {
-            choice.priority += 1
+    if !gas_active {
+        match active_pkmn.ability {
+            Abilities::PRANKSTER if choice.category == MoveCategory::Status => choice.priority += 1,
+            Abilities::GALEWINGS
+                if choice.move_type == PokemonType::FLYING
+                    && active_pkmn.hp == active_pkmn.maxhp =>
+            {
+                choice.priority += 1
+            }
+            Abilities::TRIAGE if choice.flags.heal => choice.priority += 3,
+            _ => {}
         }
-        Abilities::TRIAGE if choice.flags.heal => choice.priority += 3,
-        _ => {}
     }
 }
 
@@ -2865,7 +3070,7 @@ fn on_weather_end(
     incoming_instructions: &mut StateInstructions,
 ) {
     match state.weather.weather_type {
-        Weather::SUN => {
+        Weather::SUN | Weather::HARSHSUN => {
             for side_ref in sides {
                 let side = state.get_side(side_ref);
                 if side.get_active_immutable().ability == Abilities::PROTOSYNTHESIS {
@@ -2995,8 +3200,11 @@ fn add_end_of_turn_instructions(
         if state.terrain.terrain_type == Terrain::GRASSYTERRAIN {
             for side_ref in sides {
                 let side = state.get_side(side_ref);
+                let heal_blocked = side
+                    .volatile_statuses
+                    .contains(&PokemonVolatileStatus::HEALBLOCK);
                 let active_pkmn = side.get_active();
-                if active_pkmn.hp == 0 || !active_pkmn.is_grounded() {
+                if active_pkmn.hp == 0 || !active_pkmn.is_grounded() || heal_blocked {
                     continue;
                 }
                 let heal_amount = cmp::min(
@@ -3172,13 +3380,19 @@ fn add_end_of_turn_instructions(
     for side_ref in sides {
         let side = state.get_side(side_ref);
         let side_wish = side.wish;
-        let active_pkmn = side.get_active();
-
         if side_wish.0 > 0 {
             let decrement_wish_instruction = Instruction::DecrementWish(DecrementWishInstruction {
                 side_ref: *side_ref,
             });
-            if side_wish.0 == 1 && 0 < active_pkmn.hp && active_pkmn.hp < active_pkmn.maxhp {
+            let heal_blocked = side
+                .volatile_statuses
+                .contains(&PokemonVolatileStatus::HEALBLOCK);
+            let active_pkmn = side.get_active();
+            if side_wish.0 == 1
+                && !heal_blocked
+                && 0 < active_pkmn.hp
+                && active_pkmn.hp < active_pkmn.maxhp
+            {
                 #[cfg(not(feature = "gen4"))]
                 let heal_amount = cmp::min(active_pkmn.maxhp - active_pkmn.hp, side_wish.1);
 
@@ -3235,7 +3449,10 @@ fn add_end_of_turn_instructions(
                     .instruction_list
                     .push(burn_damage_instruction);
             }
-            PokemonStatus::POISON if active_pkmn.ability != Abilities::POISONHEAL => {
+            PokemonStatus::POISON
+                if active_pkmn.ability != Abilities::POISONHEAL
+                    || other_side_active.ability == Abilities::NEUTRALIZINGGAS =>
+            {
                 let damage_amount = cmp::max(
                     1,
                     cmp::min((active_pkmn.maxhp as f32 * 0.125) as i16, active_pkmn.hp),
@@ -3308,6 +3525,9 @@ fn add_end_of_turn_instructions(
             .volatile_statuses
             .contains(&PokemonVolatileStatus::LEECHSEED)
         {
+            let other_heal_blocked = other_side
+                .volatile_statuses
+                .contains(&PokemonVolatileStatus::HEALBLOCK);
             let active_pkmn = leechseed_side.get_active();
             let other_active_pkmn = other_side.get_active();
             if active_pkmn.hp == 0
@@ -3329,7 +3549,7 @@ fn add_end_of_turn_instructions(
                 health_sapped,
                 other_active_pkmn.maxhp - other_active_pkmn.hp,
             );
-            if health_recovered > 0 {
+            if health_recovered > 0 && !other_heal_blocked {
                 let heal_ins = Instruction::Heal(HealInstruction {
                     side_ref: side_ref.get_other_side(),
                     heal_amount: health_recovered,
@@ -3417,6 +3637,18 @@ fn add_end_of_turn_instructions(
                         ));
                     side.volatile_statuses
                         .insert(PokemonVolatileStatus::CONFUSION);
+                    if side.volatile_status_durations.confusion == 0 {
+                        side.volatile_status_durations.confusion = 3;
+                        incoming_instructions.instruction_list.push(
+                            Instruction::ChangeVolatileStatusDuration(
+                                ChangeVolatileStatusDurationInstruction {
+                                    side_ref: *side_ref,
+                                    volatile_status: PokemonVolatileStatus::CONFUSION,
+                                    amount: 3,
+                                },
+                            ),
+                        );
+                    }
                 }
             } else {
                 side.volatile_status_durations.lockedmove += 1;
@@ -3622,22 +3854,107 @@ fn add_end_of_turn_instructions(
             .volatile_statuses
             .contains(&PokemonVolatileStatus::SALTCURE)
         {
+            let (side, other_side) = state.get_both_sides(side_ref);
+            let other_has_ngas =
+                other_side.get_active_immutable().ability == Abilities::NEUTRALIZINGGAS;
             let active_pkmn = side.get_active();
-            let mut divisor = SALT_CURE_DAMAGE_DIVISOR;
-            if active_pkmn.has_type(&PokemonType::WATER)
-                || active_pkmn.has_type(&PokemonType::STEEL)
-            {
-                divisor /= 2.0;
+            if other_has_ngas || active_pkmn.ability != Abilities::MAGICGUARD {
+                let mut divisor = SALT_CURE_DAMAGE_DIVISOR;
+                if active_pkmn.has_type(&PokemonType::WATER)
+                    || active_pkmn.has_type(&PokemonType::STEEL)
+                {
+                    divisor /= 2.0;
+                }
+                let damage_amount =
+                    cmp::min((active_pkmn.maxhp as f32 / divisor) as i16, active_pkmn.hp);
+                incoming_instructions
+                    .instruction_list
+                    .push(Instruction::Damage(DamageInstruction {
+                        side_ref: *side_ref,
+                        damage_amount: damage_amount,
+                    }));
+                active_pkmn.hp -= damage_amount;
             }
-            let damage_amount =
-                cmp::min((active_pkmn.maxhp as f32 / divisor) as i16, active_pkmn.hp);
-            incoming_instructions
-                .instruction_list
-                .push(Instruction::Damage(DamageInstruction {
-                    side_ref: *side_ref,
-                    damage_amount: damage_amount,
-                }));
-            active_pkmn.hp -= damage_amount;
+        }
+        let side = state.get_side(side_ref);
+        if side
+            .volatile_statuses
+            .contains(&PokemonVolatileStatus::CURSE)
+        {
+            let (side, other_side) = state.get_both_sides(side_ref);
+            let other_has_ngas =
+                other_side.get_active_immutable().ability == Abilities::NEUTRALIZINGGAS;
+            let active_pkmn = side.get_active();
+            if active_pkmn.hp > 0
+                && (other_has_ngas || active_pkmn.ability != Abilities::MAGICGUARD)
+            {
+                let damage_amount = cmp::max(1, cmp::min(active_pkmn.maxhp / 4, active_pkmn.hp));
+                incoming_instructions
+                    .instruction_list
+                    .push(Instruction::Damage(DamageInstruction {
+                        side_ref: *side_ref,
+                        damage_amount,
+                    }));
+                active_pkmn.hp -= damage_amount;
+            }
+        }
+        let side = state.get_side(side_ref);
+        if side
+            .volatile_statuses
+            .contains(&PokemonVolatileStatus::HEALBLOCK)
+        {
+            if side
+                .volatile_statuses
+                .remove_with_check(&PokemonVolatileStatus::HEALBLOCK2)
+            {
+                incoming_instructions
+                    .instruction_list
+                    .push(Instruction::RemoveVolatileStatus(
+                        RemoveVolatileStatusInstruction {
+                            side_ref: *side_ref,
+                            volatile_status: PokemonVolatileStatus::HEALBLOCK2,
+                        },
+                    ));
+            } else {
+                side.volatile_statuses
+                    .remove(&PokemonVolatileStatus::HEALBLOCK);
+                incoming_instructions
+                    .instruction_list
+                    .push(Instruction::RemoveVolatileStatus(
+                        RemoveVolatileStatusInstruction {
+                            side_ref: *side_ref,
+                            volatile_status: PokemonVolatileStatus::HEALBLOCK,
+                        },
+                    ));
+            }
+        }
+        if side
+            .volatile_statuses
+            .contains(&PokemonVolatileStatus::CONFUSION)
+            && side.volatile_status_durations.confusion > 0
+        {
+            side.volatile_status_durations.confusion -= 1;
+            incoming_instructions.instruction_list.push(
+                Instruction::ChangeVolatileStatusDuration(
+                    ChangeVolatileStatusDurationInstruction {
+                        side_ref: *side_ref,
+                        volatile_status: PokemonVolatileStatus::CONFUSION,
+                        amount: -1,
+                    },
+                ),
+            );
+            if side.volatile_status_durations.confusion == 0 {
+                side.volatile_statuses
+                    .remove(&PokemonVolatileStatus::CONFUSION);
+                incoming_instructions
+                    .instruction_list
+                    .push(Instruction::RemoveVolatileStatus(
+                        RemoveVolatileStatusInstruction {
+                            side_ref: *side_ref,
+                            volatile_status: PokemonVolatileStatus::CONFUSION,
+                        },
+                    ));
+            }
         }
 
         let possible_statuses = [
@@ -3697,6 +4014,7 @@ fn run_move(
     attacking_side: SideReference,
     mut instructions: StateInstructions,
     hit_count: i8,
+    halve_first_hit: bool,
     does_damage: bool,
     damage_amount: i16,
     choice: &mut Choice,
@@ -3704,12 +4022,17 @@ fn run_move(
     final_instructions: &mut Vec<StateInstructions>,
 ) {
     let mut hit_sub = false;
-    for _ in 0..hit_count {
+    for hit_idx in 0..hit_count {
         if does_damage {
+            let hit_damage = if hit_idx == 0 && halve_first_hit {
+                damage_amount / 2
+            } else {
+                damage_amount
+            };
             hit_sub = generate_instructions_from_damage(
                 state,
                 choice,
-                damage_amount,
+                hit_damage,
                 &attacking_side,
                 &mut instructions,
             );
@@ -3753,6 +4076,33 @@ fn run_move(
 
     if let Some(boost) = &choice.boost {
         get_instructions_from_boosts(state, boost, &attacking_side, &mut instructions);
+    }
+
+    let redcard_triggers = does_damage
+        && !hit_sub
+        && {
+            let (atk_s, def_s) = state.get_both_sides_immutable(&attacking_side);
+            let atk = atk_s.get_active_immutable();
+            let def = def_s.get_active_immutable();
+            def.hp > 0
+                && def.item == Items::REDCARD
+                && atk.hp > 0
+                && atk_s.visible_alive_pkmn() > 1
+                && atk.ability != Abilities::GUARDDOG
+                && atk.ability != Abilities::SUCTIONCUPS
+        };
+    if redcard_triggers {
+        let def_side_ref = attacking_side.get_other_side();
+        state.get_side(&def_side_ref).get_active().item = Items::NONE;
+        instructions
+            .instruction_list
+            .push(Instruction::ChangeItem(ChangeItemInstruction {
+                side_ref: def_side_ref,
+                current_item: Items::REDCARD,
+                new_item: Items::NONE,
+            }));
+        get_instructions_from_drag(state, &def_side_ref, instructions, final_instructions);
+        return;
     }
 
     if choice.flags.drag
@@ -5095,6 +5445,13 @@ mod tests {
                     side_ref: SideReference::SideTwo,
                     volatile_status: PokemonVolatileStatus::CONFUSION,
                 }),
+                Instruction::ChangeVolatileStatusDuration(
+                    ChangeVolatileStatusDurationInstruction {
+                        side_ref: SideReference::SideTwo,
+                        volatile_status: PokemonVolatileStatus::CONFUSION,
+                        amount: 3,
+                    },
+                ),
             ],
         }];
 
@@ -5136,6 +5493,13 @@ mod tests {
                         side_ref: SideReference::SideTwo,
                         volatile_status: PokemonVolatileStatus::CONFUSION,
                     }),
+                    Instruction::ChangeVolatileStatusDuration(
+                        ChangeVolatileStatusDurationInstruction {
+                            side_ref: SideReference::SideTwo,
+                            volatile_status: PokemonVolatileStatus::CONFUSION,
+                            amount: 3,
+                        },
+                    ),
                 ],
             },
         ];
@@ -5187,6 +5551,13 @@ mod tests {
                         side_ref: SideReference::SideTwo,
                         volatile_status: PokemonVolatileStatus::CONFUSION,
                     }),
+                    Instruction::ChangeVolatileStatusDuration(
+                        ChangeVolatileStatusDurationInstruction {
+                            side_ref: SideReference::SideTwo,
+                            volatile_status: PokemonVolatileStatus::CONFUSION,
+                            amount: 3,
+                        },
+                    ),
                 ],
             },
         ];
@@ -6631,11 +7002,6 @@ mod tests {
                     previous_terrain_turns_remaining: 1,
                 }),
                 Instruction::ChangeSideCondition(ChangeSideConditionInstruction {
-                    side_ref: SideReference::SideOne,
-                    side_condition: PokemonSideCondition::Reflect,
-                    amount: -1,
-                }),
-                Instruction::ChangeSideCondition(ChangeSideConditionInstruction {
                     side_ref: SideReference::SideTwo,
                     side_condition: PokemonSideCondition::Reflect,
                     amount: -1,
@@ -7291,10 +7657,17 @@ mod tests {
 
         let expected_instructions: StateInstructions = StateInstructions {
             percentage: 100.0,
-            instruction_list: vec![Instruction::Damage(DamageInstruction {
-                side_ref: SideReference::SideTwo,
-                damage_amount: 49,
-            })],
+            instruction_list: vec![
+                Instruction::ChangeItem(ChangeItemInstruction {
+                    side_ref: SideReference::SideTwo,
+                    current_item: Items::FOCUSSASH,
+                    new_item: Items::NONE,
+                }),
+                Instruction::Damage(DamageInstruction {
+                    side_ref: SideReference::SideTwo,
+                    damage_amount: 49,
+                }),
+            ],
         };
 
         assert_eq!(instructions, vec![expected_instructions])

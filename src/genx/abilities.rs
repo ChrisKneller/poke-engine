@@ -4,8 +4,8 @@ use super::generate_instructions::{add_remove_status_instructions, apply_boost_i
 use super::items::{get_choice_move_disable_instructions, Items};
 use super::state::{PokemonVolatileStatus, Terrain, Weather};
 use crate::choices::{
-    Boost, Choice, Choices, Effect, Heal, MoveCategory, MoveTarget, Secondary, StatBoosts,
-    VolatileStatus,
+    Boost, Choice, Choices, Effect, Heal, MoveCategory, MoveTarget, MultiHitMove, Secondary,
+    StatBoosts, VolatileStatus,
 };
 use crate::define_enum_with_from_str;
 use crate::instruction::{
@@ -544,6 +544,11 @@ pub fn ability_before_move(
     let (attacking_side, defending_side) = state.get_both_sides(side_ref);
     let active_pkmn = attacking_side.get_active();
     let defending_pkmn = defending_side.get_active();
+    if active_pkmn.ability == Abilities::NEUTRALIZINGGAS
+        || defending_pkmn.ability == Abilities::NEUTRALIZINGGAS
+    {
+        return;
+    }
 
     match defending_pkmn.ability {
         Abilities::NEUTRALIZINGGAS => {
@@ -722,7 +727,18 @@ pub fn ability_after_damage_hit(
     }
     match active_pkmn.ability {
         Abilities::BATTLEBOND => {
-            if damage_dealt > 0 && defending_side.get_active_immutable().hp == 0 {
+            if damage_dealt > 0
+                && defending_side.get_active_immutable().hp == 0
+                && !active_pkmn.once_per_battle_ability_used
+            {
+                active_pkmn.once_per_battle_ability_used = true;
+                instructions
+                    .instruction_list
+                    .push(Instruction::ToggleOncePerBattleAbilityUsed(
+                        ToggleOncePerBattleAbilityUsedInstruction {
+                            side_ref: *side_ref,
+                        },
+                    ));
                 apply_boost_instruction(
                     attacking_side,
                     &PokemonBoostableStat::Attack,
@@ -1338,6 +1354,9 @@ pub fn ability_end_of_turn(
     instructions: &mut StateInstructions,
 ) {
     let (attacking_side, defending_side) = state.get_both_sides(side_ref);
+    let heal_blocked = attacking_side
+        .volatile_statuses
+        .contains(&PokemonVolatileStatus::HEALBLOCK);
     let active_pkmn = attacking_side.get_active();
     if defending_side.get_active_immutable().ability == Abilities::NEUTRALIZINGGAS {
         return;
@@ -1441,7 +1460,13 @@ pub fn ability_end_of_turn(
             }
         }
         Abilities::ICEBODY => {
-            if state.weather_is_active(&Weather::HAIL) {
+            if (state.weather_is_active(&Weather::HAIL)
+                || state.weather_is_active(&Weather::SNOW))
+                && !state
+                    .get_side_immutable(side_ref)
+                    .volatile_statuses
+                    .contains(&PokemonVolatileStatus::HEALBLOCK)
+            {
                 let active_pkmn = state.get_side(side_ref).get_active();
                 let health_recovered =
                     cmp::min(active_pkmn.maxhp / 16, active_pkmn.maxhp - active_pkmn.hp);
@@ -1457,7 +1482,8 @@ pub fn ability_end_of_turn(
             }
         }
         Abilities::POISONHEAL => {
-            if active_pkmn.hp < active_pkmn.maxhp
+            if !heal_blocked
+                && active_pkmn.hp < active_pkmn.maxhp
                 && (active_pkmn.status == PokemonStatus::POISON
                     || active_pkmn.status == PokemonStatus::TOXIC)
             {
@@ -1784,7 +1810,8 @@ pub fn ability_on_switch_in(
             }
         }
         Abilities::PROTOSYNTHESIS => {
-            let sun_is_active = state.weather_is_active(&Weather::SUN);
+            let sun_is_active = state.weather_is_active(&Weather::SUN)
+                || state.weather_is_active(&Weather::HARSHSUN);
             let attacking_side = state.get_side(side_ref);
             let volatile = protosynthesis_volatile_from_side(&attacking_side);
             protosynthesus_or_quarkdrive_on_switch_in(
@@ -2267,7 +2294,9 @@ pub fn ability_modify_attack_being_used(
 ) {
     let (attacking_side, defending_side) = state.get_both_sides_immutable(attacking_side_ref);
     let attacking_pkmn = attacking_side.get_active_immutable();
-    if defending_side.get_active_immutable().ability == Abilities::NEUTRALIZINGGAS {
+    if attacking_pkmn.ability == Abilities::NEUTRALIZINGGAS
+        || defending_side.get_active_immutable().ability == Abilities::NEUTRALIZINGGAS
+    {
         return;
     }
     match attacking_pkmn.ability {
@@ -2279,6 +2308,7 @@ pub fn ability_modify_attack_being_used(
         ))]
         Abilities::PRANKSTER => {
             if attacker_choice.category == MoveCategory::Status
+                && attacker_choice.target == MoveTarget::Opponent
                 && defending_side
                     .get_active_immutable()
                     .has_type(&PokemonType::DARK)
@@ -2325,6 +2355,8 @@ pub fn ability_modify_attack_being_used(
         Abilities::ORICHALCUMPULSE => {
             // the boost needs the sun to be active, so cloud nine and air lock suppress it
             if attacker_choice.category == MoveCategory::Physical
+                && attacker_choice.move_id != Choices::BODYPRESS
+                && attacker_choice.move_id != Choices::FOULPLAY
                 && (state.weather_is_active(&Weather::SUN)
                     || state.weather_is_active(&Weather::HARSHSUN))
             {
@@ -2419,7 +2451,10 @@ pub fn ability_modify_attack_being_used(
             attacker_choice.flags.contact = false;
         }
         Abilities::PUREPOWER => {
-            if attacker_choice.category == MoveCategory::Physical {
+            if attacker_choice.category == MoveCategory::Physical
+                && attacker_choice.move_id != Choices::BODYPRESS
+                && attacker_choice.move_id != Choices::FOULPLAY
+            {
                 attacker_choice.base_power *= 2.0;
             }
         }
@@ -2436,7 +2471,9 @@ pub fn ability_modify_attack_being_used(
             }
         }
         Abilities::FLAREBOOST => {
-            if attacking_pkmn.status == PokemonStatus::BURN {
+            if attacker_choice.category == MoveCategory::Special
+                && attacking_pkmn.status == PokemonStatus::BURN
+            {
                 attacker_choice.base_power *= 1.5;
             }
         }
@@ -2474,12 +2511,18 @@ pub fn ability_modify_attack_being_used(
             attacker_choice.recoil = None;
         }
         Abilities::HUGEPOWER => {
-            if attacker_choice.category == MoveCategory::Physical {
+            if attacker_choice.category == MoveCategory::Physical
+                && attacker_choice.move_id != Choices::BODYPRESS
+                && attacker_choice.move_id != Choices::FOULPLAY
+            {
                 attacker_choice.base_power *= 2.0;
             }
         }
         Abilities::SOLARPOWER => {
-            if state.weather_is_active(&Weather::SUN) {
+            if attacker_choice.category == MoveCategory::Special
+                && (state.weather_is_active(&Weather::SUN)
+                    || state.weather_is_active(&Weather::HARSHSUN))
+            {
                 attacker_choice.base_power *= 1.5;
             }
         }
@@ -2559,7 +2602,10 @@ pub fn ability_modify_attack_being_used(
             }
         }
         Abilities::GORILLATACTICS => {
-            if attacker_choice.category == MoveCategory::Physical {
+            if attacker_choice.category == MoveCategory::Physical
+                && attacker_choice.move_id != Choices::BODYPRESS
+                && attacker_choice.move_id != Choices::FOULPLAY
+            {
                 attacker_choice.base_power *= 1.5;
             }
         }
@@ -2674,7 +2720,11 @@ pub fn ability_modify_attack_being_used(
         }
         Abilities::HUSTLE => {
             if attacker_choice.category == MoveCategory::Physical {
-                attacker_choice.base_power *= 1.5;
+                if attacker_choice.move_id != Choices::BODYPRESS
+                    && attacker_choice.move_id != Choices::FOULPLAY
+                {
+                    attacker_choice.base_power *= 1.5;
+                }
                 attacker_choice.accuracy *= 0.80
             }
         }
@@ -2698,7 +2748,11 @@ pub fn ability_modify_attack_being_used(
         }
         // guts ignoring the burn's damage reduction is in damage_calc's burn_modifier
         Abilities::GUTS => {
-            if attacking_pkmn.status != PokemonStatus::NONE {
+            if attacker_choice.category == MoveCategory::Physical
+                && attacker_choice.move_id != Choices::BODYPRESS
+                && attacker_choice.move_id != Choices::FOULPLAY
+                && attacking_pkmn.status != PokemonStatus::NONE
+            {
                 attacker_choice.base_power *= 1.5;
             }
         }
@@ -2712,8 +2766,9 @@ pub fn ability_modify_attack_being_used(
             }
         }
         Abilities::TOXICBOOST => {
-            if attacking_pkmn.status == PokemonStatus::POISON
-                || attacking_pkmn.status == PokemonStatus::TOXIC
+            if attacker_choice.category == MoveCategory::Physical
+                && (attacking_pkmn.status == PokemonStatus::POISON
+                    || attacking_pkmn.status == PokemonStatus::TOXIC)
             {
                 attacker_choice.base_power *= 1.5;
             }
@@ -2731,7 +2786,8 @@ pub fn ability_modify_attack_against(
     let (attacking_side, defending_side) = state.get_both_sides_immutable(attacking_side_ref);
     let attacking_pkmn = attacking_side.get_active_immutable();
     let target_pkmn = defending_side.get_active_immutable();
-    if target_pkmn.ability == Abilities::NEUTRALIZINGGAS
+    if attacking_pkmn.ability == Abilities::NEUTRALIZINGGAS
+        || target_pkmn.ability == Abilities::NEUTRALIZINGGAS
         || attacker_choice.target == MoveTarget::User
     {
         return;
@@ -2743,6 +2799,8 @@ pub fn ability_modify_attack_against(
     match target_pkmn.ability {
         Abilities::TABLETSOFRUIN => {
             if attacker_choice.category == MoveCategory::Physical
+                && attacker_choice.move_id != Choices::BODYPRESS
+                && attacker_choice.move_id != Choices::FOULPLAY
                 && attacking_pkmn.ability != Abilities::TABLETSOFRUIN
             {
                 attacker_choice.base_power *= 0.75;
@@ -2782,7 +2840,9 @@ pub fn ability_modify_attack_against(
             }
         }
         Abilities::MULTISCALE => {
-            if target_pkmn.hp == target_pkmn.maxhp {
+            if target_pkmn.hp == target_pkmn.maxhp
+                && attacker_choice.multi_hit() == MultiHitMove::None
+            {
                 attacker_choice.base_power /= 2.0;
             }
         }
@@ -2915,7 +2975,9 @@ pub fn ability_modify_attack_against(
             }
         }
         Abilities::SHADOWSHIELD => {
-            if target_pkmn.hp == target_pkmn.maxhp {
+            if target_pkmn.hp == target_pkmn.maxhp
+                && attacker_choice.multi_hit() == MultiHitMove::None
+            {
                 attacker_choice.base_power /= 2.0;
             }
         }

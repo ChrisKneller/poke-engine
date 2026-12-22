@@ -5,7 +5,9 @@ use super::damage_calc::{
 };
 use super::generate_instructions::{apply_boost_instruction, immune_to_status};
 use super::state::Terrain;
-use crate::choices::{Choice, Choices, Effect, MoveCategory, MoveTarget, Secondary, StatBoosts};
+use crate::choices::{
+    Choice, Choices, Effect, MoveCategory, MoveTarget, MultiHitMove, Secondary, StatBoosts,
+};
 use crate::define_enum_with_from_str;
 use crate::engine::generate_instructions::add_remove_status_instructions;
 use crate::instruction::{
@@ -18,7 +20,6 @@ use crate::state::{
 };
 use std::cmp;
 
-#[cfg(feature = "gen4")]
 use super::state::PokemonVolatileStatus;
 
 define_enum_with_from_str! {
@@ -281,8 +282,35 @@ define_enum_with_from_str! {
         TATSUGIRINITE,
         ZERAORITE,
         ZYGARDITE,
+        REDCARD,
     },
     default = UNKNOWNITEM
+}
+
+impl Items {
+    pub fn is_resist_berry(self) -> bool {
+        matches!(
+            self,
+            Items::BABIRIBERRY
+                | Items::CHARTIBERRY
+                | Items::CHILANBERRY
+                | Items::CHOPLEBERRY
+                | Items::COBABERRY
+                | Items::COLBURBERRY
+                | Items::HABANBERRY
+                | Items::KASIBBERRY
+                | Items::KEBIABERRY
+                | Items::OCCABERRY
+                | Items::PASSHOBERRY
+                | Items::PAYAPABERRY
+                | Items::RINDOBERRY
+                | Items::ROSELIBERRY
+                | Items::SHUCABERRY
+                | Items::TANGABERRY
+                | Items::WACANBERRY
+                | Items::YACHEBERRY
+        )
+    }
 }
 
 pub fn get_choice_move_disable_instructions(
@@ -324,7 +352,9 @@ fn damage_reduction_berry(
                 new_item: Items::NONE,
             }));
         defending_pkmn.item = Items::NONE;
-        choice.base_power /= 2.0;
+        if choice.multi_hit() == MultiHitMove::None {
+            choice.base_power /= 2.0;
+        }
     }
 }
 
@@ -397,6 +427,12 @@ fn sitrus_berry(
     attacking_side: &mut Side,
     instructions: &mut StateInstructions,
 ) {
+    if attacking_side
+        .volatile_statuses
+        .contains(&PokemonVolatileStatus::HEALBLOCK)
+    {
+        return;
+    }
     let active_pkmn = attacking_side.get_active();
     let heal_amount = cmp::min(active_pkmn.maxhp / 4, active_pkmn.maxhp - active_pkmn.hp);
     instructions
@@ -520,7 +556,9 @@ pub fn item_before_move(
                     },
                 ));
                 defending_pkmn.item = Items::NONE;
-                choice.base_power /= 2.0;
+                if choice.multi_hit() == MultiHitMove::None {
+                    choice.base_power /= 2.0;
+                }
             }
         }
         Items::COBABERRY => damage_reduction_berry(
@@ -781,13 +819,7 @@ pub fn item_before_move(
         Items::LUMBERRY if active_pkmn.status != PokemonStatus::NONE => {
             lum_berry(side_ref, attacking_side, instructions)
         }
-        Items::SITRUSBERRY
-            if active_pkmn.ability == Abilities::GLUTTONY
-                && active_pkmn.hp <= active_pkmn.maxhp / 2 =>
-        {
-            sitrus_berry(side_ref, attacking_side, instructions)
-        }
-        Items::SITRUSBERRY if active_pkmn.hp <= active_pkmn.maxhp / 4 => {
+        Items::SITRUSBERRY if active_pkmn.hp <= active_pkmn.maxhp / 2 => {
             sitrus_berry(side_ref, attacking_side, instructions)
         }
         Items::ASPEARBERRY if active_pkmn.status == PokemonStatus::FREEZE => {
@@ -937,6 +969,9 @@ pub fn item_end_of_turn(
     instructions: &mut StateInstructions,
 ) {
     let attacking_side = state.get_side(side_ref);
+    let heal_blocked = attacking_side
+        .volatile_statuses
+        .contains(&PokemonVolatileStatus::HEALBLOCK);
     let active_pkmn = attacking_side.get_active();
     match active_pkmn.item {
         Items::LUMBERRY if active_pkmn.status != PokemonStatus::NONE => {
@@ -965,7 +1000,7 @@ pub fn item_end_of_turn(
         }
         Items::BLACKSLUDGE => {
             if active_pkmn.has_type(&PokemonType::POISON) {
-                if active_pkmn.hp < active_pkmn.maxhp {
+                if active_pkmn.hp < active_pkmn.maxhp && !heal_blocked {
                     let heal_amount =
                         cmp::min(active_pkmn.maxhp / 16, active_pkmn.maxhp - active_pkmn.hp);
                     let ins = Instruction::Heal(HealInstruction {
@@ -1001,8 +1036,12 @@ pub fn item_end_of_turn(
             }
         }
         Items::LEFTOVERS => {
-            let attacker = state.get_side(side_ref).get_active();
-            if attacker.hp < attacker.maxhp {
+            let side = state.get_side(side_ref);
+            let heal_blocked = side
+                .volatile_statuses
+                .contains(&PokemonVolatileStatus::HEALBLOCK);
+            let attacker = side.get_active();
+            if !heal_blocked && attacker.hp < attacker.maxhp {
                 let heal_amount = cmp::min(attacker.maxhp / 16, attacker.maxhp - attacker.hp);
                 let ins = Instruction::Heal(HealInstruction {
                     side_ref: side_ref.clone(),
@@ -1197,7 +1236,10 @@ pub fn item_modify_attack_being_used(
             }
         }
         Items::CHOICEBAND => {
-            if attacking_choice.category == MoveCategory::Physical {
+            if attacking_choice.category == MoveCategory::Physical
+                && attacking_choice.move_id != Choices::BODYPRESS
+                && attacking_choice.move_id != Choices::FOULPLAY
+            {
                 attacking_choice.base_power *= 1.5;
             }
         }
@@ -1460,6 +1502,14 @@ pub fn item_modify_attack_being_used(
                 attacking_choice.move_type = PokemonType::POISON;
             }
             if attacking_choice.move_type == PokemonType::POISON {
+                attacking_choice.base_power *= 1.2;
+            }
+        }
+        Items::BLANKPLATE => {
+            if attacking_choice.move_id == Choices::JUDGMENT {
+                attacking_choice.move_type = PokemonType::NORMAL;
+            }
+            if attacking_choice.move_type == PokemonType::NORMAL {
                 attacking_choice.base_power *= 1.2;
             }
         }

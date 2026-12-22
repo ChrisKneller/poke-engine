@@ -159,7 +159,7 @@ pub fn modify_choice(
                 _ => {}
             }
         }
-        Choices::RAGINGBULL => {
+        Choices::RAGINGBULL | Choices::BRICKBREAK | Choices::PSYCHICFANGS => {
             // this gives the correct result even though it's not the "correct" way to implement it
             // reflect is only removed if the move hits, but I don't have a way to check that
             // doubling the power ensures the same damage calculation
@@ -270,6 +270,23 @@ pub fn modify_choice(
                 attacker_choice.base_power *= 2.0;
             }
         }
+        Choices::VENOSHOCK => {
+            let def_status = defending_side.get_active_immutable().status;
+            if def_status == PokemonStatus::POISON || def_status == PokemonStatus::TOXIC {
+                attacker_choice.base_power *= 2.0;
+            }
+        }
+        Choices::CURSE => {
+            if attacking_side
+                .get_active_immutable()
+                .has_type(&PokemonType::GHOST)
+            {
+                attacker_choice.boost = None;
+                attacker_choice.volatile_status = None;
+            } else {
+                attacker_choice.volatile_status = None;
+            }
+        }
         Choices::RAGEFIST => {
             let hits = attacking_side.get_active_immutable().times_attacked.min(6) as f32;
             attacker_choice.base_power = 50.0 + 50.0 * hits;
@@ -296,14 +313,23 @@ pub fn modify_choice(
         }
 
         Choices::MORNINGSUN | Choices::MOONLIGHT | Choices::SYNTHESIS => {
-            if attacking_side.get_active_immutable().ability == Abilities::MEGASOL {
+            let attacker = attacking_side.get_active_immutable();
+            let defender = defending_side.get_active_immutable();
+            let gas_active = attacker.ability == Abilities::NEUTRALIZINGGAS
+                || defender.ability == Abilities::NEUTRALIZINGGAS;
+            if !gas_active && attacker.ability == Abilities::MEGASOL {
                 attacker_choice.heal = Some(Heal {
                     target: MoveTarget::User,
                     amount: 0.667,
                 })
             } else {
-                match state.weather.weather_type {
-                    Weather::SUN => {
+                let eff_weather = if state.air_lock_active() {
+                    Weather::NONE
+                } else {
+                    state.weather.weather_type
+                };
+                match eff_weather {
+                    Weather::SUN | Weather::HARSHSUN => {
                         attacker_choice.heal = Some(Heal {
                             target: MoveTarget::User,
                             amount: 0.667,
@@ -468,11 +494,20 @@ pub fn modify_choice(
             }
         }
         Choices::WEATHERBALL => {
-            if attacking_side.get_active_immutable().ability == Abilities::MEGASOL {
+            let attacker = attacking_side.get_active_immutable();
+            let defender = defending_side.get_active_immutable();
+            let gas_active = attacker.ability == Abilities::NEUTRALIZINGGAS
+                || defender.ability == Abilities::NEUTRALIZINGGAS;
+            if !gas_active && attacker.ability == Abilities::MEGASOL {
                 attacker_choice.base_power = 100.0;
                 attacker_choice.move_type = PokemonType::FIRE;
             } else {
-                match state.weather.weather_type {
+                let eff_weather = if state.air_lock_active() {
+                    Weather::NONE
+                } else {
+                    state.weather.weather_type
+                };
+                match eff_weather {
                     Weather::SUN | Weather::HARSHSUN => {
                         attacker_choice.base_power = 100.0;
                         attacker_choice.move_type = PokemonType::FIRE;
@@ -504,7 +539,7 @@ pub fn modify_choice(
             }
         }
         Choices::BLIZZARD => {
-            if state.weather_is_active(&Weather::HAIL) {
+            if state.weather_is_active(&Weather::HAIL) || state.weather_is_active(&Weather::SNOW) {
                 attacker_choice.accuracy = 100.0;
             }
         }
@@ -658,7 +693,7 @@ pub fn modify_choice(
                 attacker_choice,
             ) > 1.0
             {
-                attacker_choice.base_power *= 1.3;
+                attacker_choice.base_power *= 5461.0 / 4096.0;
             }
         }
         Choices::GRASSKNOT | Choices::LOWKICK => {
@@ -837,7 +872,7 @@ pub fn choice_after_damage_hit(
                 instructions.instruction_list.push(typechange_instruction);
             }
         }
-        Choices::RAGINGBULL => {
+        Choices::RAGINGBULL | Choices::BRICKBREAK | Choices::PSYCHICFANGS => {
             if defending_side.side_conditions.reflect > 0 {
                 instructions
                     .instruction_list
@@ -937,6 +972,24 @@ pub fn choice_after_damage_hit(
                 state.terrain.turns_remaining = 0;
             }
         }
+        Choices::GLAIVERUSH => {
+            if !attacking_side
+                .volatile_statuses
+                .contains(&PokemonVolatileStatus::GLAIVERUSH)
+            {
+                instructions
+                    .instruction_list
+                    .push(Instruction::ApplyVolatileStatus(
+                        ApplyVolatileStatusInstruction {
+                            side_ref: *attacking_side_ref,
+                            volatile_status: PokemonVolatileStatus::GLAIVERUSH,
+                        },
+                    ));
+                attacking_side
+                    .volatile_statuses
+                    .insert(PokemonVolatileStatus::GLAIVERUSH);
+            }
+        }
         _ => {}
     }
 }
@@ -1012,6 +1065,20 @@ pub fn choice_before_move(
     let (attacking_side, defending_side) = state.get_both_sides(attacking_side_ref);
 
     destinybond_before_move(attacking_side, attacking_side_ref, choice, instructions);
+
+    if attacking_side
+        .volatile_statuses
+        .remove_with_check(&PokemonVolatileStatus::GLAIVERUSH)
+    {
+        instructions
+            .instruction_list
+            .push(Instruction::RemoveVolatileStatus(
+                RemoveVolatileStatusInstruction {
+                    side_ref: *attacking_side_ref,
+                    volatile_status: PokemonVolatileStatus::GLAIVERUSH,
+                },
+            ));
+    }
 
     if attacking_side.get_active_immutable().status == PokemonStatus::FREEZE
         && CHOICE_THAWS_USER.contains(&choice.move_id)
@@ -1177,30 +1244,49 @@ pub fn choice_hazard_clear(
                 state.terrain.terrain_type = Terrain::NONE;
                 state.terrain.turns_remaining = 0;
             }
-            let side_condition_clears = [
+            let hazard_clears = [
                 PokemonSideCondition::Stealthrock,
                 PokemonSideCondition::Spikes,
                 PokemonSideCondition::ToxicSpikes,
                 PokemonSideCondition::StickyWeb,
-                PokemonSideCondition::Reflect,
-                PokemonSideCondition::LightScreen,
-                PokemonSideCondition::AuroraVeil,
             ];
 
             for side in [SideReference::SideOne, SideReference::SideTwo] {
-                for side_condition in side_condition_clears {
+                for side_condition in hazard_clears {
                     let side_condition_num = state
                         .get_side_immutable(&side)
                         .get_side_condition(side_condition);
                     if side_condition_num > 0 {
                         let i = Instruction::ChangeSideCondition(ChangeSideConditionInstruction {
                             side_ref: side,
-                            side_condition: side_condition,
+                            side_condition,
                             amount: -1 * side_condition_num,
                         });
                         state.apply_one_instruction(&i);
                         instructions.instruction_list.push(i)
                     }
+                }
+            }
+
+            // Defog only clears Reflect/Light Screen/Aurora Veil on the target side.
+            let target_side = attacking_side_ref.get_other_side();
+            let screen_clears = [
+                PokemonSideCondition::Reflect,
+                PokemonSideCondition::LightScreen,
+                PokemonSideCondition::AuroraVeil,
+            ];
+            for side_condition in screen_clears {
+                let side_condition_num = state
+                    .get_side_immutable(&target_side)
+                    .get_side_condition(side_condition);
+                if side_condition_num > 0 {
+                    let i = Instruction::ChangeSideCondition(ChangeSideConditionInstruction {
+                        side_ref: target_side,
+                        side_condition,
+                        amount: -1 * side_condition_num,
+                    });
+                    state.apply_one_instruction(&i);
+                    instructions.instruction_list.push(i)
                 }
             }
         }
@@ -1535,30 +1621,73 @@ pub fn choice_special_effect(
                     previous_trickroom_turns_remaining: state.trick_room.turns_remaining,
                 }));
             state.trick_room.active = !state.trick_room.active;
+            state.trick_room.turns_remaining = new_turns_remaining;
         }
         Choices::PAINSPLIT => {
             if !defending_side
                 .volatile_statuses
                 .contains(&PokemonVolatileStatus::SUBSTITUTE)
             {
-                let target_hp = (attacking_side.get_active_immutable().hp
-                    + defending_side.get_active_immutable().hp)
-                    / 2;
+                let attacker_hp = attacking_side.get_active_immutable().hp;
+                let attacker_maxhp = attacking_side.get_active_immutable().maxhp;
+                let defender_hp = defending_side.get_active_immutable().hp;
+                let defender_maxhp = defending_side.get_active_immutable().maxhp;
+                let raw_target_hp = (attacker_hp + defender_hp) / 2;
+                let attacker_target_hp = raw_target_hp.min(attacker_maxhp);
+                let defender_target_hp = raw_target_hp.min(defender_maxhp);
                 instructions
                     .instruction_list
                     .push(Instruction::Damage(DamageInstruction {
                         side_ref: *attacking_side_ref,
-                        damage_amount: attacking_side.get_active_immutable().hp - target_hp,
+                        damage_amount: attacker_hp - attacker_target_hp,
                     }));
                 instructions
                     .instruction_list
                     .push(Instruction::Damage(DamageInstruction {
                         side_ref: attacking_side_ref.get_other_side(),
-                        damage_amount: defending_side.get_active_immutable().hp - target_hp,
+                        damage_amount: defender_hp - defender_target_hp,
                     }));
 
-                attacking_side.get_active().hp = target_hp;
-                defending_side.get_active().hp = target_hp;
+                attacking_side.get_active().hp = attacker_target_hp;
+                defending_side.get_active().hp = defender_target_hp;
+            }
+        }
+        Choices::CURSE => {
+            if attacking_side
+                .get_active_immutable()
+                .has_type(&PokemonType::GHOST)
+            {
+                let attacker = attacking_side.get_active();
+                let cost = cmp::min(attacker.maxhp / 2, attacker.hp);
+                if cost > 0 {
+                    instructions
+                        .instruction_list
+                        .push(Instruction::Damage(DamageInstruction {
+                            side_ref: *attacking_side_ref,
+                            damage_amount: cost,
+                        }));
+                    attacker.hp -= cost;
+                }
+                if defending_side.get_active_immutable().hp > 0
+                    && !defending_side
+                        .volatile_statuses
+                        .contains(&PokemonVolatileStatus::CURSE)
+                    && !defending_side
+                        .volatile_statuses
+                        .contains(&PokemonVolatileStatus::SUBSTITUTE)
+                {
+                    instructions
+                        .instruction_list
+                        .push(Instruction::ApplyVolatileStatus(
+                            ApplyVolatileStatusInstruction {
+                                side_ref: attacking_side_ref.get_other_side(),
+                                volatile_status: PokemonVolatileStatus::CURSE,
+                            },
+                        ));
+                    defending_side
+                        .volatile_statuses
+                        .insert(PokemonVolatileStatus::CURSE);
+                }
             }
         }
         Choices::SUBSTITUTE | Choices::SHEDTAIL => {
