@@ -559,27 +559,38 @@ pub fn evaluate_move_pp_with_scale(pokemon: &Pokemon, scale: f32) -> f32 {
         return evaluate_recovery_pp(pokemon);
     }
     let mut best_rec_pp: Option<i8> = None;
-    let mut move_score = 0.0;
+    let mut total_atk_pp: i32 = 0;
+    let mut has_damaging = false;
+    let mut total_pp: i32 = 0;
     for mv in pokemon.moves.into_iter() {
         if mv.id == Choices::NONE {
             continue;
         }
+        let pp = mv.pp.max(0);
+        total_pp += pp as i32;
         if is_recovery_move(mv.id) {
-            let pp = mv.pp.max(0).min(16);
+            let rpp = pp.min(6);
             best_rec_pp = Some(match best_rec_pp {
-                Some(cur) => cur.max(pp),
-                None => pp,
+                Some(cur) => cur.max(rpp),
+                None => rpp,
             });
-        } else {
-            let pp = mv.pp.max(0).min(32);
-            move_score += 3.0 * (pp as f32).sqrt();
+        }
+        if mv.choice.category != MoveCategory::Status {
+            has_damaging = true;
+            total_atk_pp += pp as i32;
         }
     }
-    let rec_score = match best_rec_pp {
-        Some(pp) => 10.0 * (pp as f32).sqrt(),
+    let rec_deficit = match best_rec_pp {
+        Some(pp) => 18.0 * ((1.0 + pp as f32).ln() - 7.0_f32.ln()),
         None => 0.0,
     };
-    scale * (rec_score + move_score)
+    let atk_deficit = if has_damaging {
+        20.0 * ((1.0 + total_atk_pp.min(12) as f32).ln() - 13.0_f32.ln())
+    } else {
+        0.0
+    };
+    let tot_deficit = 8.0 * ((1.0 + total_pp.min(12) as f32).ln() - 13.0_f32.ln());
+    scale * (rec_deficit + atk_deficit + tot_deficit)
 }
 
 fn evaluate_pokemon(pokemon: &Pokemon, has_switch: bool) -> f32 {
@@ -619,12 +630,13 @@ fn evaluate_pokemon(pokemon: &Pokemon, has_switch: bool) -> f32 {
         score = 0.0;
     }
 
-    if pp_scale > 0.0 {
-        // Add concave PP asset post-clamp so low-HP mons preserve PP sensitivity.
-        score += evaluate_move_pp_with_scale(pokemon, pp_scale);
-    }
-
     score += POKEMON_ALIVE;
+
+    if pp_scale > 0.0 {
+        // Apply zero-anchored PP deficit post-clamp so full-PP mons are unchanged
+        // and low-HP living mons never score below 0.0.
+        score = (score + evaluate_move_pp_with_scale(pokemon, pp_scale)).max(0.0);
+    }
 
     score
 }
@@ -1574,27 +1586,65 @@ mod wish_weight_tests {
     fn concave_move_pp_asset_and_regen_haze_hooks() {
         let mut p = Pokemon::default();
         p.moves[&crate::state::PokemonMoveIndex::M0].id = Choices::RECOVER;
+        p.moves[&crate::state::PokemonMoveIndex::M0].choice.category = MoveCategory::Status;
         p.moves[&crate::state::PokemonMoveIndex::M0].pp = 8;
         p.moves[&crate::state::PokemonMoveIndex::M1].id = Choices::WATERFALL;
+        p.moves[&crate::state::PokemonMoveIndex::M1].choice.category = MoveCategory::Physical;
         p.moves[&crate::state::PokemonMoveIndex::M1].pp = 24;
+        p.moves[&crate::state::PokemonMoveIndex::M2].id = Choices::CURSE;
+        p.moves[&crate::state::PokemonMoveIndex::M2].choice.category = MoveCategory::Status;
+        p.moves[&crate::state::PokemonMoveIndex::M2].pp = 16;
         let base = evaluate_move_pp_with_scale(&p, 1.0);
+        assert_eq!(base, 0.0);
 
         p.moves[&crate::state::PokemonMoveIndex::M1].pp = 23;
         let drop_high = base - evaluate_move_pp_with_scale(&p, 1.0);
+        assert_eq!(drop_high, 0.0);
+
+        p.moves[&crate::state::PokemonMoveIndex::M1].pp = 12;
+        let at_12 = evaluate_move_pp_with_scale(&p, 1.0);
+        p.moves[&crate::state::PokemonMoveIndex::M1].pp = 11;
+        let drop_mid = at_12 - evaluate_move_pp_with_scale(&p, 1.0);
+
         p.moves[&crate::state::PokemonMoveIndex::M1].pp = 2;
         let at_2 = evaluate_move_pp_with_scale(&p, 1.0);
         p.moves[&crate::state::PokemonMoveIndex::M1].pp = 1;
         let drop_2_to_1 = at_2 - evaluate_move_pp_with_scale(&p, 1.0);
         p.moves[&crate::state::PokemonMoveIndex::M1].pp = 0;
         let drop_1_to_0 = at_2 - drop_2_to_1 - evaluate_move_pp_with_scale(&p, 1.0);
-        assert!(drop_high < drop_2_to_1 && drop_2_to_1 < drop_1_to_0);
+        assert!(drop_mid < drop_2_to_1 && drop_2_to_1 < drop_1_to_0);
 
-        // Recovery PP drop > non-recovery PP drop
+        // Recovery PP drop (6->5) > attacking PP drop (12->11)
         p.moves[&crate::state::PokemonMoveIndex::M1].pp = 24;
-        let rec_8 = evaluate_move_pp_with_scale(&p, 1.0);
-        p.moves[&crate::state::PokemonMoveIndex::M0].pp = 7;
-        let rec_drop = rec_8 - evaluate_move_pp_with_scale(&p, 1.0);
-        assert!(rec_drop > drop_high);
+        p.moves[&crate::state::PokemonMoveIndex::M0].pp = 6;
+        let rec_6 = evaluate_move_pp_with_scale(&p, 1.0);
+        p.moves[&crate::state::PokemonMoveIndex::M0].pp = 5;
+        let rec_drop = rec_6 - evaluate_move_pp_with_scale(&p, 1.0);
+        assert!(rec_drop > drop_mid);
+
+        // At 6->5 PP with CURSE=6 (total_pp>=12), spending mono-attacker Waterfall costs strictly more than Curse (0.0)
+        p.moves[&crate::state::PokemonMoveIndex::M0].pp = 8;
+        p.moves[&crate::state::PokemonMoveIndex::M1].pp = 6;
+        p.moves[&crate::state::PokemonMoveIndex::M2].pp = 6;
+        let s_66 = evaluate_move_pp_with_scale(&p, 1.0);
+        p.moves[&crate::state::PokemonMoveIndex::M1].pp = 5;
+        let atk_drop_6_to_5 = s_66 - evaluate_move_pp_with_scale(&p, 1.0);
+        p.moves[&crate::state::PokemonMoveIndex::M1].pp = 6;
+        p.moves[&crate::state::PokemonMoveIndex::M2].pp = 5;
+        let status_drop_6_to_5 = s_66 - evaluate_move_pp_with_scale(&p, 1.0);
+        assert_eq!(status_drop_6_to_5, 0.0);
+        assert!(atk_drop_6_to_5 > status_drop_6_to_5);
+
+        // With a second attacking move (combined attack PP = 24 >= 12), spending 1 Waterfall costs 0.0
+        p.moves[&crate::state::PokemonMoveIndex::M1].pp = 12;
+        p.moves[&crate::state::PokemonMoveIndex::M2].pp = 16;
+        p.moves[&crate::state::PokemonMoveIndex::M3].id = Choices::EARTHQUAKE;
+        p.moves[&crate::state::PokemonMoveIndex::M3].choice.category = MoveCategory::Physical;
+        p.moves[&crate::state::PokemonMoveIndex::M3].pp = 12;
+        let multi_base = evaluate_move_pp_with_scale(&p, 1.0);
+        p.moves[&crate::state::PokemonMoveIndex::M1].pp = 11;
+        let multi_drop = multi_base - evaluate_move_pp_with_scale(&p, 1.0);
+        assert_eq!(multi_drop, 0.0);
 
         // Regenerator cushion
         let mut side = Side::default();
