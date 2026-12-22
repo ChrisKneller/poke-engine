@@ -1715,3 +1715,97 @@ fn test_mcts_and_threaded_do_not_panic_on_terminal_faint_node() {
     );
     assert!(res2.iteration_count > 0);
 }
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_cant_sleep_does_not_decrement_pp() {
+    use poke_engine::state::PokemonStatus;
+    let mut state = State::default();
+    state.side_one.get_active().status = PokemonStatus::SLEEP;
+    state.side_one.get_active().rest_turns = 2;
+    state
+        .side_one
+        .get_active()
+        .replace_move(PokemonMoveIndex::M0, Choices::WATERFALL);
+    state.side_one.get_active().moves.m0.pp = 5;
+    state
+        .side_two
+        .get_active()
+        .replace_move(PokemonMoveIndex::M0, Choices::SPLASH);
+
+    let ins = generate_instructions_from_move_pair(
+        &mut state,
+        &MoveChoice::Move(PokemonMoveIndex::M0),
+        &MoveChoice::Move(PokemonMoveIndex::M0),
+        false,
+    );
+    assert!(!ins.is_empty());
+    for branch in &ins {
+        assert!(
+            !branch
+                .instruction_list
+                .iter()
+                .any(|i| matches!(i, Instruction::DecrementPP(_))),
+            "cant|slp must not decrement PP; got {:?}",
+            branch.instruction_list
+        );
+        let mut after = state.clone();
+        after.apply_instructions(&branch.instruction_list);
+        assert_eq!(after.side_one.get_active_immutable().moves.m0.pp, 5);
+    }
+}
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_sleep_talk_decrements_only_sleep_talk_pp_not_called_move() {
+    use poke_engine::state::PokemonStatus;
+    let mut state = State::default();
+    state.side_one.get_active().status = PokemonStatus::SLEEP;
+    state.side_one.get_active().rest_turns = 2;
+    state
+        .side_one
+        .get_active()
+        .replace_move(PokemonMoveIndex::M0, Choices::SLEEPTALK);
+    state.side_one.get_active().moves.m0.pp = 5;
+    state
+        .side_one
+        .get_active()
+        .replace_move(PokemonMoveIndex::M1, Choices::WATERFALL);
+    state.side_one.get_active().moves.m1.pp = 5;
+    state
+        .side_one
+        .get_active()
+        .replace_move(PokemonMoveIndex::M2, Choices::NONE);
+    state
+        .side_one
+        .get_active()
+        .replace_move(PokemonMoveIndex::M3, Choices::NONE);
+    state
+        .side_two
+        .get_active()
+        .replace_move(PokemonMoveIndex::M0, Choices::SPLASH);
+
+    let ins = generate_instructions_from_move_pair(
+        &mut state,
+        &MoveChoice::Move(PokemonMoveIndex::M0),
+        &MoveChoice::Move(PokemonMoveIndex::M0),
+        false,
+    );
+    assert!(!ins.is_empty());
+    for branch in &ins {
+        let mut after = state.clone();
+        after.apply_instructions(&branch.instruction_list);
+        assert_eq!(
+            after.side_one.get_active_immutable().moves.m0.pp,
+            4,
+            "Sleep Talk PP must decrement 5 -> 4; got {:?}",
+            branch.instruction_list
+        );
+        assert_eq!(
+            after.side_one.get_active_immutable().moves.m1.pp,
+            5,
+            "Sleep Talk-called Waterfall PP must remain 5; got {:?}",
+            branch.instruction_list
+        );
+    }
+}

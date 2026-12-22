@@ -2348,10 +2348,12 @@ pub fn generate_instructions_from_move(
         return;
     }
 
-    // most of the time pp decrement doesn't matter and just adds another instruction
-    // so we only decrement pp if the move is at 10 or less pp since that is when it starts
-    // to matter
-    if choice.move_id != Choices::STRUGGLE {
+    let apply_pp_decrement = |state: &mut State,
+                              incoming_instructions: &mut StateInstructions,
+                              choice: &Choice| {
+        if choice.move_id == Choices::STRUGGLE || choice.sleep_talk_move {
+            return;
+        }
         let (attacker_side, defender_side) = state.get_both_sides(&attacking_side);
         let active = attacker_side.get_active();
         let cur_pp = active.moves[&choice.move_index].pp;
@@ -2373,7 +2375,7 @@ pub fn generate_instructions_from_move(
                 }));
             active.moves[&choice.move_index].pp -= pp_decrement_amount;
         }
-    }
+    };
 
     if !choice.sleep_talk_move {
         generate_instructions_from_existing_status_conditions(
@@ -2389,6 +2391,8 @@ pub fn generate_instructions_from_move(
         .get_active_immutable();
     if choice.move_id == Choices::SLEEPTALK && attacker.status == PokemonStatus::SLEEP {
         let new_choices = attacker.get_sleep_talk_choices();
+        // Decrement Sleep Talk's own PP once; called moves have sleep_talk_move=true and skip PP cost.
+        apply_pp_decrement(state, &mut incoming_instructions, choice);
         state.reverse_instructions(&incoming_instructions.instruction_list);
         let num_choices = new_choices.len() as f32;
         for mut new_choice in new_choices {
@@ -2413,6 +2417,11 @@ pub fn generate_instructions_from_move(
         }
         return;
     }
+
+    // most of the time pp decrement doesn't matter and just adds another instruction
+    // so we only decrement pp if the move is at 10 or less pp since that is when it starts
+    // to matter
+    apply_pp_decrement(state, &mut incoming_instructions, choice);
 
     if move_has_no_effect(state, &choice, &attacking_side) {
         state.reverse_instructions(&incoming_instructions.instruction_list);
