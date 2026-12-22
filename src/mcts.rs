@@ -179,12 +179,18 @@ impl Node {
         children: &mut HashMap<(usize, usize, usize), Box<[Node]>>,
         rng: &mut impl Rng,
     ) -> *mut Node {
-        let s1_move = &self.s1_options.as_ref().unwrap()[s1_move_index].move_choice;
-        let s2_move = &self.s2_options.as_ref().unwrap()[s2_move_index].move_choice;
-        // if the battle is over or both moves are none there is no need to expand
+        let s1_opts = self.s1_options.as_ref().unwrap();
+        let s2_opts = self.s2_options.as_ref().unwrap();
+        // if the battle is over or either side has no legal options there is no need to expand
         if (state.battle_is_over() != 0.0 && !self.root)
-            || (s1_move == &MoveChoice::None && s2_move == &MoveChoice::None)
+            || s1_opts.is_empty()
+            || s2_opts.is_empty()
         {
+            return self as *mut Node;
+        }
+        let s1_move = &s1_opts[s1_move_index].move_choice;
+        let s2_move = &s2_opts[s2_move_index].move_choice;
+        if s1_move == &MoveChoice::None && s2_move == &MoveChoice::None {
             return self as *mut Node;
         }
         let should_branch_on_damage = self.root || (*self.parent).root;

@@ -1295,6 +1295,12 @@ impl State {
                     self.side_two.switch_out_move_second_saved_move,
                 );
             }
+            if side_one_options.is_empty() {
+                side_one_options.push(MoveChoice::None);
+            }
+            if side_two_options.is_empty() {
+                side_two_options.push(MoveChoice::None);
+            }
             return (side_one_options, side_two_options);
         }
 
@@ -1308,6 +1314,12 @@ impl State {
                     self.side_one.switch_out_move_second_saved_move,
                 );
             }
+            if side_one_options.is_empty() {
+                side_one_options.push(MoveChoice::None);
+            }
+            if side_two_options.is_empty() {
+                side_two_options.push(MoveChoice::None);
+            }
             return (side_one_options, side_two_options);
         }
 
@@ -1317,16 +1329,28 @@ impl State {
         if side_one_force_switch && side_two_force_switch {
             self.side_one.add_switches(&mut side_one_options);
             self.side_two.add_switches(&mut side_two_options);
+            if side_one_options.is_empty() {
+                side_one_options.push(MoveChoice::None);
+            }
+            if side_two_options.is_empty() {
+                side_two_options.push(MoveChoice::None);
+            }
             return (side_one_options, side_two_options);
         }
         if side_one_force_switch {
             self.side_one.add_switches(&mut side_one_options);
+            if side_one_options.is_empty() {
+                side_one_options.push(MoveChoice::None);
+            }
             side_two_options.push(MoveChoice::None);
             return (side_one_options, side_two_options);
         }
         if side_two_force_switch {
             side_one_options.push(MoveChoice::None);
             self.side_two.add_switches(&mut side_two_options);
+            if side_two_options.is_empty() {
+                side_two_options.push(MoveChoice::None);
+            }
             return (side_one_options, side_two_options);
         }
 

@@ -250,12 +250,15 @@ impl Node {
             .options
             .get()
             .expect("options initialised before expand");
+        if (state.battle_is_over() != 0.0 && !self.root)
+            || options.s1.is_empty()
+            || options.s2.is_empty()
+        {
+            return None;
+        }
         let s1_move = &options.s1[s1_index].move_choice;
         let s2_move = &options.s2[s2_index].move_choice;
-
-        if (state.battle_is_over() != 0.0 && !self.root)
-            || (s1_move == &MoveChoice::None && s2_move == &MoveChoice::None)
-        {
+        if s1_move == &MoveChoice::None && s2_move == &MoveChoice::None {
             return None;
         }
 

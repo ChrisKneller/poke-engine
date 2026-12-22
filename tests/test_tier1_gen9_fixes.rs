@@ -1610,3 +1610,108 @@ fn test_rage_fist_2732614832_t42_t43_mcts_repro() {
         ev_t43_fix
     );
 }
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_get_all_options_never_empty_on_terminal_or_last_mon_force_switch() {
+    // All mons fainted on side 1
+    let mut s1_dead = State::default();
+    for idx in [
+        PokemonIndex::P0,
+        PokemonIndex::P1,
+        PokemonIndex::P2,
+        PokemonIndex::P3,
+        PokemonIndex::P4,
+        PokemonIndex::P5,
+    ] {
+        s1_dead.side_one.pokemon[idx].hp = 0;
+    }
+    let (s1, s2) = s1_dead.get_all_options();
+    assert!(!s1.is_empty() && !s2.is_empty());
+
+    // Both sides completely fainted
+    let mut both_dead = s1_dead.clone();
+    for idx in [
+        PokemonIndex::P0,
+        PokemonIndex::P1,
+        PokemonIndex::P2,
+        PokemonIndex::P3,
+        PokemonIndex::P4,
+        PokemonIndex::P5,
+    ] {
+        both_dead.side_two.pokemon[idx].hp = 0;
+    }
+    let (s1, s2) = both_dead.get_all_options();
+    assert!(!s1.is_empty() && !s2.is_empty());
+
+    // side_one.force_switch = true with no alive bench mon
+    let mut last_fs = State::default();
+    for idx in [
+        PokemonIndex::P1,
+        PokemonIndex::P2,
+        PokemonIndex::P3,
+        PokemonIndex::P4,
+        PokemonIndex::P5,
+    ] {
+        last_fs.side_one.pokemon[idx].hp = 0;
+    }
+    last_fs.side_one.force_switch = true;
+    let (s1, s2) = last_fs.get_all_options();
+    assert!(!s1.is_empty() && !s2.is_empty());
+}
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_mcts_and_threaded_do_not_panic_on_terminal_faint_node() {
+    use poke_engine::choices::MOVES;
+    use poke_engine::mcts::perform_mcts;
+    use poke_engine::mcts_threaded::perform_mcts_shared_tree;
+    use poke_engine::state::Move;
+    use std::time::Duration;
+
+    let mut st = State::default();
+    for idx in [
+        PokemonIndex::P1,
+        PokemonIndex::P2,
+        PokemonIndex::P3,
+        PokemonIndex::P4,
+        PokemonIndex::P5,
+    ] {
+        st.side_one.pokemon[idx].hp = 0;
+        st.side_two.pokemon[idx].hp = 0;
+    }
+    st.side_one.get_active().hp = 1;
+    st.side_two.get_active().hp = 1;
+    st.side_one.get_active().moves.m0 = Move {
+        id: Choices::TACKLE,
+        pp: 10,
+        disabled: false,
+        choice: MOVES.get(&Choices::TACKLE).unwrap().clone(),
+    };
+    st.side_two.get_active().moves.m0 = Move {
+        id: Choices::TACKLE,
+        pp: 10,
+        disabled: false,
+        choice: MOVES.get(&Choices::TACKLE).unwrap().clone(),
+    };
+
+    let (s1, s2) = st.get_all_options();
+    let res1 = perform_mcts(
+        &mut st.clone(),
+        s1.clone(),
+        s2.clone(),
+        Duration::from_millis(200),
+        2000,
+    );
+    assert!(res1.iteration_count > 0);
+
+    let res2 = perform_mcts_shared_tree(
+        &mut st.clone(),
+        s1,
+        s2,
+        Duration::from_millis(200),
+        2000,
+        2,
+    );
+    assert!(res2.iteration_count > 0);
+}
