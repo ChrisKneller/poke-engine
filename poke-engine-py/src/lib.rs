@@ -611,6 +611,8 @@ pub struct PyPokemon {
     #[pyo3(set)]
     pub tera_penalty: Option<f32>,
     #[pyo3(set)]
+    pub eval_weight: Option<f32>,
+    #[pyo3(set)]
     pub times_attacked: u8,
     pub moves: Vec<PyMove>,
 }
@@ -653,6 +655,7 @@ impl From<Pokemon> for PyPokemon {
             tera_type: other.tera_type.to_string(),
             once_per_battle_ability_used: other.once_per_battle_ability_used,
             tera_penalty: other.tera_penalty,
+            eval_weight: other.eval_weight,
             times_attacked: other.times_attacked.min(6),
             moves: other
                 .moves
@@ -706,6 +709,10 @@ impl Into<Pokemon> for PyPokemon {
                 .tera_penalty
                 .filter(|v| v.is_finite())
                 .map(|v| v.clamp(-150.0, 0.0)),
+            eval_weight: self
+                .eval_weight
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.5, 2.0)),
             times_attacked: self.times_attacked.min(6),
             transform_backup: None,
             moves: PokemonMoves {
@@ -748,6 +755,7 @@ impl PyPokemon {
         tera_type="typeless".to_string(),
         once_per_battle_ability_used=false,
         tera_penalty=None,
+        eval_weight=None,
         times_attacked=0,
     ))]
     fn new(
@@ -777,6 +785,7 @@ impl PyPokemon {
         tera_type: String,
         once_per_battle_ability_used: bool,
         tera_penalty: Option<f32>,
+        eval_weight: Option<f32>,
         times_attacked: u8,
     ) -> Self {
         if base_ability == "" {
@@ -810,6 +819,9 @@ impl PyPokemon {
             tera_penalty: tera_penalty
                 .filter(|v| v.is_finite())
                 .map(|v| v.clamp(-150.0, 0.0)),
+            eval_weight: eval_weight
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.5, 2.0)),
             times_attacked: times_attacked.min(6),
             moves,
         }

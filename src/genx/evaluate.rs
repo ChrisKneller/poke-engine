@@ -1236,16 +1236,22 @@ fn evaluate_side(side: &Side, opp_side: &Side) -> f32 {
     while let Some(pkmn) = iter.next() {
         if pkmn.hp > 0 {
             let is_active = iter.pokemon_index == side.active_index;
-            let mon_score = (evaluate_pokemon(pkmn, has_switch)
-                + evaluate_hazards(pkmn, side, has_switch))
-            .max(POKEMON_ALIVE)
-                + evaluate_full_hp_shield_with_bonus(
-                    side,
-                    opp_side,
-                    pkmn,
-                    is_active,
-                    full_hp_shield_eval(),
-                );
+            let mon_weight = pkmn
+                .eval_weight
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.5, 2.0))
+                .unwrap_or(1.0);
+            let mon_score = mon_weight
+                * ((evaluate_pokemon(pkmn, has_switch)
+                    + evaluate_hazards(pkmn, side, has_switch))
+                .max(POKEMON_ALIVE)
+                    + evaluate_full_hp_shield_with_bonus(
+                        side,
+                        opp_side,
+                        pkmn,
+                        is_active,
+                        full_hp_shield_eval(),
+                    ));
             score += mon_score;
             if is_active {
                 if side

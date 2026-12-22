@@ -886,6 +886,7 @@ pub struct Pokemon {
     pub tera_type: PokemonType,
     pub once_per_battle_ability_used: bool,
     pub tera_penalty: Option<f32>,
+    pub eval_weight: Option<f32>,
     pub times_attacked: u8,
     pub transform_backup: Option<Box<TransformBackup>>,
     pub moves: PokemonMoves,
@@ -919,6 +920,7 @@ impl Default for Pokemon {
             tera_type: PokemonType::NORMAL,
             once_per_battle_ability_used: false,
             tera_penalty: None,
+            eval_weight: None,
             times_attacked: 0,
             transform_backup: None,
             moves: PokemonMoves {
@@ -1018,8 +1020,19 @@ impl Pokemon {
             .tera_penalty
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(-150.0, 0.0));
+        let sanitized_ew = self
+            .eval_weight
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.5, 2.0))
+            .filter(|v| (v - 1.0).abs() > 1e-4);
         let ta = self.times_attacked.min(6);
-        if ta > 0 {
+        if let Some(ew) = sanitized_ew {
+            let pen_str = sanitized_pen.map(|p| p.to_string()).unwrap_or_default();
+            format!(
+                "{},{},{},{},{}",
+                base, self.once_per_battle_ability_used, pen_str, ta, ew
+            )
+        } else if ta > 0 {
             let pen_str = sanitized_pen.map(|p| p.to_string()).unwrap_or_default();
             format!(
                 "{},{},{},{}",
@@ -1099,6 +1112,11 @@ impl Pokemon {
                 .and_then(|s| s.parse::<u8>().ok())
                 .map(|v| v.min(6))
                 .unwrap_or(0),
+            eval_weight: split
+                .get(32)
+                .and_then(|s| s.parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.5, 2.0)),
             transform_backup: None,
         }
     }

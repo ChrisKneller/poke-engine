@@ -1809,3 +1809,56 @@ fn test_sleep_talk_decrements_only_sleep_talk_pp_not_called_move() {
         );
     }
 }
+
+#[test]
+#[cfg(feature = "gen9")]
+fn test_eval_weight_wire_roundtrip_and_scaling() {
+    use poke_engine::engine::evaluate::evaluate;
+    use poke_engine::state::Pokemon;
+
+    let mut state = State::default();
+    for idx in [
+        PokemonIndex::P1,
+        PokemonIndex::P2,
+        PokemonIndex::P3,
+        PokemonIndex::P4,
+        PokemonIndex::P5,
+    ] {
+        state.side_one.pokemon[idx].hp = 0;
+        state.side_two.pokemon[idx].hp = 0;
+    }
+    state.side_one.get_active().hp = 400;
+    state.side_one.get_active().maxhp = 400;
+    state.side_two.get_active().hp = 400;
+    state.side_two.get_active().maxhp = 400;
+
+    // None and 1.0 omit field 32 (wire format unchanged)
+    let base_ser = state.side_one.get_active().serialize();
+    assert_eq!(base_ser.split(',').count(), 29, "base_ser={}", base_ser);
+    state.side_one.get_active().eval_weight = Some(1.0);
+    assert_eq!(state.side_one.get_active().serialize(), base_ser);
+
+    // NaN omitted on serialize
+    state.side_one.get_active().eval_weight = Some(f32::NAN);
+    assert_eq!(state.side_one.get_active().serialize(), base_ser);
+
+    // Clamped to 2.0 and round-tripped through State serialize/deserialize
+    state.side_one.get_active().eval_weight = Some(5.0);
+    let rt_clamped = Pokemon::deserialize(&state.side_one.get_active().serialize());
+    assert_eq!(rt_clamped.eval_weight, Some(2.0));
+
+    // Exact positive scaling in evaluate()
+    state.side_one.get_active().eval_weight = None;
+    let base_eval = evaluate(&state);
+    state.side_one.get_active().eval_weight = Some(1.4);
+    let ser = state.serialize();
+    let rt = State::deserialize(&ser);
+    assert_eq!(rt.side_one.get_active_immutable().eval_weight, Some(1.4));
+    let weighted_eval = evaluate(&rt);
+    assert!(
+        weighted_eval > base_eval + 30.0,
+        "expected weighted_eval ({}) > base_eval ({}) + 30",
+        weighted_eval,
+        base_eval
+    );
+}
