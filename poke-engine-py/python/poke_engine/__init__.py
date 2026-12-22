@@ -147,7 +147,11 @@ class MctsResult:
 
 
 def monte_carlo_tree_search(
-    state: State, duration_ms: int = 1000, iterations: int = 0, threads: int = 1
+    state: State,
+    duration_ms: int = 1000,
+    iterations: int = 0,
+    threads: int = 1,
+    opp_stay_floor: float = 0.0,
 ) -> MctsResult:
     """
     Perform monte-carlo-tree-search on the given state and for the given duration
@@ -160,10 +164,12 @@ def monte_carlo_tree_search(
     :type iterations: int
     :param threads: number of threads to use for the search
     :type threads: int
+    :param opp_stay_floor: minimum probability at the root to sample opponent stay-in options
+    :type opp_stay_floor: float
     :return: the result of the search
     :rtype: MctsResult
     """
-    return MctsResult._from_rust(mcts(state, duration_ms, iterations, threads))
+    return MctsResult._from_rust(mcts(state, duration_ms, iterations, threads, opp_stay_floor))
 
 
 def iterative_deepening_expectiminimax(

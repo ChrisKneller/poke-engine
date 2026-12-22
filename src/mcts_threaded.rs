@@ -160,17 +160,33 @@ impl Node {
         })
     }
 
-    fn select_move_pair(&self, state: &State) -> (usize, usize) {
+    fn select_move_pair<R: Rng + ?Sized>(
+        &self,
+        state: &State,
+        rng: &mut R,
+        opp_stay_floor: f32,
+    ) -> (usize, usize) {
         let options = self.ensure_options(state);
         let parent_visits = self
             .times_visited
             .load(Ordering::Acquire)
             .saturating_add(self.virtual_losses.load(Ordering::Acquire).max(0) as u32)
             .max(1);
-        (
-            self.maximize_ucb_for_side(&options.s1, parent_visits),
-            self.maximize_ucb_for_side(&options.s2, parent_visits),
-        )
+        let s1_index = self.maximize_ucb_for_side(&options.s1, parent_visits);
+        let s2_index = if self.root
+            && opp_stay_floor > 0.0
+            && options
+                .s2
+                .iter()
+                .any(|n| matches!(n.move_choice, MoveChoice::Switch(_)))
+            && rng.random::<f32>() < opp_stay_floor
+        {
+            self.maximize_ucb_for_side_stay_only(&options.s2, parent_visits)
+                .unwrap_or_else(|| self.maximize_ucb_for_side(&options.s2, parent_visits))
+        } else {
+            self.maximize_ucb_for_side(&options.s2, parent_visits)
+        };
+        (s1_index, s2_index)
     }
 
     fn selection<R: Rng + ?Sized>(
@@ -179,6 +195,7 @@ impl Node {
         rng: &mut R,
         children: &ChildMap,
         path: &mut Vec<PathStep>,
+        opp_stay_floor: f32,
     ) -> (*const Node, usize, usize) {
         // raw pointers walk both the root (a standalone Arc<Node>) and children
         // (Nodes living inside a branch's Arc<[Node]>) uniformly. every node is
@@ -187,7 +204,8 @@ impl Node {
         let mut current: *const Node = Arc::as_ptr(root);
         loop {
             let node = unsafe { &*current };
-            let (s1_index, s2_index) = node.select_move_pair(state);
+            let (s1_index, s2_index) =
+                node.select_move_pair(state, rng, if node.root { opp_stay_floor } else { 0.0 });
             let options = node.options.get().expect("options set during selection");
 
             let key = (node.as_key(), s1_index, s2_index);
@@ -233,6 +251,23 @@ impl Node {
             })
             .map(|(i, _)| i)
             .unwrap_or(0)
+    }
+
+    fn maximize_ucb_for_side_stay_only(
+        &self,
+        side_options: &[MoveNode],
+        parent_visits: u32,
+    ) -> Option<usize> {
+        side_options
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| crate::mcts::is_stay_in_move(&n.move_choice))
+            .max_by(|(_, a), (_, b)| {
+                a.ucb1(parent_visits)
+                    .partial_cmp(&b.ucb1(parent_visits))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i)
     }
 
     /// looks up or creates the child branch for `(s1_index, s2_index)` and
@@ -330,10 +365,12 @@ fn mcts_iteration<R: Rng + ?Sized>(
     rng: &mut R,
     children: &ChildMap,
     path: &mut Vec<PathStep>,
+    opp_stay_floor: f32,
 ) {
     path.clear();
 
-    let (leaf, s1_index, s2_index) = Node::selection(root, state, rng, children, path);
+    let (leaf, s1_index, s2_index) =
+        Node::selection(root, state, rng, children, path, opp_stay_floor);
     let leaf = unsafe { &*leaf };
 
     let options = leaf.options.get().expect("options set during selection");
@@ -386,6 +423,7 @@ fn run_mcts_loop(
     started_iterations: Arc<AtomicU32>,
     deadline: Instant,
     search_limit: SearchLimit,
+    opp_stay_floor: f32,
 ) {
     let mut rng = rng();
     let mut path = Vec::with_capacity(16);
@@ -399,6 +437,7 @@ fn run_mcts_loop(
                 &mut rng,
                 &children,
                 &mut path,
+                opp_stay_floor,
             );
             current_iterations = started_iterations.fetch_add(1, Ordering::AcqRel);
         }
@@ -428,6 +467,27 @@ pub fn perform_mcts_shared_tree(
     max_iterations: u32,
     worker_count: usize,
 ) -> MctsResult {
+    perform_mcts_shared_tree_with_stay_floor(
+        state,
+        side_one_options,
+        side_two_options,
+        max_time,
+        max_iterations,
+        worker_count,
+        0.0,
+    )
+}
+
+pub fn perform_mcts_shared_tree_with_stay_floor(
+    state: &mut State,
+    side_one_options: Vec<MoveChoice>,
+    side_two_options: Vec<MoveChoice>,
+    max_time: Duration,
+    max_iterations: u32,
+    worker_count: usize,
+    opp_stay_floor: f32,
+) -> MctsResult {
+    let opp_stay_floor = crate::mcts::sanitize_opp_stay_floor(opp_stay_floor);
     let root_eval = evaluate(state);
     let deadline = Instant::now() + max_time;
     let root = Node::new_root(side_one_options, side_two_options);
@@ -456,6 +516,7 @@ pub fn perform_mcts_shared_tree(
                     started_iterations,
                     deadline,
                     search_limit,
+                    opp_stay_floor,
                 );
             });
         }

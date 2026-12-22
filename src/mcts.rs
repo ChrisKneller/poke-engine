@@ -44,6 +44,18 @@ pub(crate) fn eval_abs_weight() -> f32 {
     })
 }
 
+pub(crate) fn is_stay_in_move(mc: &MoveChoice) -> bool {
+    !matches!(mc, MoveChoice::Switch(_) | MoveChoice::None)
+}
+
+pub(crate) fn sanitize_opp_stay_floor(opp_stay_floor: f32) -> f32 {
+    if opp_stay_floor.is_nan() {
+        0.0
+    } else {
+        opp_stay_floor.clamp(0.0, 0.95)
+    }
+}
+
 pub(crate) fn blend_rollout_eval(eval: f32, root_eval: f32, abs_weight: f32) -> f32 {
     let delta = eval - root_eval;
     if abs_weight == 0.0 {
@@ -125,11 +137,28 @@ impl Node {
         choice
     }
 
+    pub fn maximize_ucb_for_side_stay_only(&self, side_map: &[MoveNode]) -> Option<usize> {
+        let mut choice: Option<usize> = None;
+        let mut best_ucb1 = f32::MIN;
+        for (index, node) in side_map.iter().enumerate() {
+            if !is_stay_in_move(&node.move_choice) {
+                continue;
+            }
+            let this_ucb1 = node.ucb1(self.times_visited);
+            if choice.is_none() || this_ucb1 > best_ucb1 {
+                best_ucb1 = this_ucb1;
+                choice = Some(index);
+            }
+        }
+        choice
+    }
+
     pub unsafe fn selection(
         &mut self,
         state: &mut State,
         children: &mut HashMap<(usize, usize, usize), Box<[Node]>>,
         rng: &mut impl Rng,
+        opp_stay_floor: f32,
     ) -> (*mut Node, usize, usize) {
         if self.s1_options.is_none() {
             let (s1_options, s2_options) = state.get_all_options();
@@ -137,14 +166,26 @@ impl Node {
         }
 
         let s1_mc_index = self.maximize_ucb_for_side(self.s1_options.as_ref().unwrap());
-        let s2_mc_index = self.maximize_ucb_for_side(self.s2_options.as_ref().unwrap());
+        let s2_opts = self.s2_options.as_ref().unwrap();
+        let s2_mc_index = if self.root
+            && opp_stay_floor > 0.0
+            && s2_opts
+                .iter()
+                .any(|n| matches!(n.move_choice, MoveChoice::Switch(_)))
+            && rng.random::<f32>() < opp_stay_floor
+        {
+            self.maximize_ucb_for_side_stay_only(s2_opts)
+                .unwrap_or_else(|| self.maximize_ucb_for_side(s2_opts))
+        } else {
+            self.maximize_ucb_for_side(s2_opts)
+        };
         let key = (self as *mut Node as usize, s1_mc_index, s2_mc_index);
         match children.get_mut(&key) {
             Some(child_vector) => {
                 let child_vec_ptr = child_vector as *mut Box<[Node]>;
                 let chosen_child = self.sample_node(child_vec_ptr, rng);
                 state.apply_instructions(&(*chosen_child).instructions.instruction_list);
-                (*chosen_child).selection(state, children, rng)
+                (*chosen_child).selection(state, children, rng, 0.0)
             }
             None => (self as *mut Node, s1_mc_index, s2_mc_index),
         }
@@ -306,8 +347,10 @@ fn mcts_iteration(
     root_eval: &f32,
     children: &mut HashMap<(usize, usize, usize), Box<[Node]>>,
     rng: &mut impl Rng,
+    opp_stay_floor: f32,
 ) {
-    let (mut new_node, s1_move, s2_move) = unsafe { root_node.selection(state, children, rng) };
+    let (mut new_node, s1_move, s2_move) =
+        unsafe { root_node.selection(state, children, rng, opp_stay_floor) };
     new_node = unsafe { (*new_node).expand(state, s1_move, s2_move, children, rng) };
     let rollout_result = unsafe { (*new_node).rollout(state, root_eval) };
     unsafe { (*new_node).backpropagate(rollout_result, state) }
@@ -324,12 +367,20 @@ fn run_mcts_loop(
     root_eval: &f32,
     children: &mut HashMap<(usize, usize, usize), Box<[Node]>>,
     limit: SearchLimit,
+    opp_stay_floor: f32,
 ) {
     let mut rng = rng();
     let start_time = Instant::now();
     loop {
         for _ in 0..1000 {
-            mcts_iteration(root_node, state, root_eval, children, &mut rng);
+            mcts_iteration(
+                root_node,
+                state,
+                root_eval,
+                children,
+                &mut rng,
+                opp_stay_floor,
+            );
         }
         if root_node.times_visited >= 10_000_000 {
             break;
@@ -356,6 +407,25 @@ pub fn perform_mcts(
     max_time: Duration,
     max_iterations: u32,
 ) -> MctsResult {
+    perform_mcts_with_stay_floor(
+        state,
+        side_one_options,
+        side_two_options,
+        max_time,
+        max_iterations,
+        0.0,
+    )
+}
+
+pub fn perform_mcts_with_stay_floor(
+    state: &mut State,
+    side_one_options: Vec<MoveChoice>,
+    side_two_options: Vec<MoveChoice>,
+    max_time: Duration,
+    max_iterations: u32,
+    opp_stay_floor: f32,
+) -> MctsResult {
+    let opp_stay_floor = sanitize_opp_stay_floor(opp_stay_floor);
     let mut root_node = Node::new();
     unsafe {
         root_node.populate(side_one_options, side_two_options);
@@ -375,6 +445,7 @@ pub fn perform_mcts(
         &root_eval,
         &mut children,
         search_limit,
+        opp_stay_floor,
     );
 
     let result = MctsResult {
@@ -453,5 +524,133 @@ mod tests {
         assert!((lose_hold + 60.0).abs() < 1e-5, "got={}", lose_hold);
         assert!(sigmoid(win_hold) > 0.5);
         assert!(sigmoid(lose_hold) < 0.5);
+    }
+
+    #[test]
+    fn sanitize_opp_stay_floor_clamps_and_handles_nan() {
+        assert_eq!(sanitize_opp_stay_floor(f32::NAN), 0.0);
+        assert_eq!(sanitize_opp_stay_floor(-0.5), 0.0);
+        assert_eq!(sanitize_opp_stay_floor(0.45), 0.45);
+        assert_eq!(sanitize_opp_stay_floor(1.5), 0.95);
+    }
+
+    #[test]
+    fn opp_stay_floor_enforces_root_stay_in_visits() {
+        use crate::choices::{Choices, MOVES};
+        use crate::mcts_threaded::perform_mcts_shared_tree_with_stay_floor;
+        use crate::state::{Move, PokemonIndex};
+
+        let mut st = State::default();
+        for idx in [
+            PokemonIndex::P2,
+            PokemonIndex::P3,
+            PokemonIndex::P4,
+            PokemonIndex::P5,
+        ] {
+            st.side_one.pokemon[idx].hp = 0;
+            st.side_two.pokemon[idx].hp = 0;
+        }
+        st.side_one.pokemon[PokemonIndex::P1].hp = 0;
+        st.side_one.pokemon[PokemonIndex::P0].hp = 400;
+        st.side_one.pokemon[PokemonIndex::P0].maxhp = 400;
+        st.side_one.pokemon[PokemonIndex::P0].attack = 250;
+        st.side_one.pokemon[PokemonIndex::P0].speed = 300;
+        st.side_one.pokemon[PokemonIndex::P0].moves.m0 = Move {
+            id: Choices::EARTHQUAKE,
+            pp: 10,
+            disabled: false,
+            choice: MOVES.get(&Choices::EARTHQUAKE).unwrap().clone(),
+        };
+
+        // s2 active is weak and nearly KO'd; s2 bench P1 is healthy and bulky.
+        st.side_two.pokemon[PokemonIndex::P0].hp = 10;
+        st.side_two.pokemon[PokemonIndex::P0].maxhp = 300;
+        st.side_two.pokemon[PokemonIndex::P0].speed = 50;
+        st.side_two.pokemon[PokemonIndex::P0].moves.m0 = Move {
+            id: Choices::SPLASH,
+            pp: 40,
+            disabled: false,
+            choice: MOVES.get(&Choices::SPLASH).unwrap().clone(),
+        };
+        st.side_two.pokemon[PokemonIndex::P1].hp = 500;
+        st.side_two.pokemon[PokemonIndex::P1].maxhp = 500;
+        st.side_two.pokemon[PokemonIndex::P1].defense = 300;
+        st.side_two.pokemon[PokemonIndex::P1].attack = 200;
+        st.side_two.pokemon[PokemonIndex::P1].speed = 100;
+        st.side_two.pokemon[PokemonIndex::P1].moves.m0 = Move {
+            id: Choices::TACKLE,
+            pp: 35,
+            disabled: false,
+            choice: MOVES.get(&Choices::TACKLE).unwrap().clone(),
+        };
+
+        let (s1, s2) = st.get_all_options();
+        assert!(s2.iter().any(is_stay_in_move));
+        assert!(s2.iter().any(|m| matches!(m, MoveChoice::Switch(_))));
+
+        let stay_share = |res: &MctsResult| -> f32 {
+            let total: u32 = res.s2.iter().map(|r| r.visits).sum();
+            let stay: u32 = res
+                .s2
+                .iter()
+                .filter(|r| is_stay_in_move(&r.move_choice))
+                .map(|r| r.visits)
+                .sum();
+            stay as f32 / total.max(1) as f32
+        };
+
+        let base_single = perform_mcts_with_stay_floor(
+            &mut st.clone(),
+            s1.clone(),
+            s2.clone(),
+            Duration::from_millis(500),
+            4000,
+            0.0,
+        );
+        assert!(base_single.iteration_count >= 4000);
+
+        let floor_single = perform_mcts_with_stay_floor(
+            &mut st.clone(),
+            s1.clone(),
+            s2.clone(),
+            Duration::from_millis(500),
+            4000,
+            0.5,
+        );
+        let single_share = stay_share(&floor_single);
+        assert!(
+            single_share >= 0.40,
+            "single-thread stay_share={} (base={})",
+            single_share,
+            stay_share(&base_single)
+        );
+
+        let base_shared = perform_mcts_shared_tree_with_stay_floor(
+            &mut st.clone(),
+            s1.clone(),
+            s2.clone(),
+            Duration::from_millis(500),
+            4000,
+            2,
+            0.0,
+        );
+        assert!(base_shared.iteration_count >= 4000);
+
+        let floor_shared = perform_mcts_shared_tree_with_stay_floor(
+            &mut st.clone(),
+            s1,
+            s2,
+            Duration::from_millis(500),
+            4000,
+            2,
+            0.5,
+        );
+        let shared_share = stay_share(&floor_shared);
+        assert!(
+            shared_share >= 0.40,
+            "shared-tree stay_share={} (base={})",
+            shared_share,
+            stay_share(&base_shared)
+        );
     }
 }

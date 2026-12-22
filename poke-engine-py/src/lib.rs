@@ -11,8 +11,8 @@ use poke_engine::engine::generate_instructions::{
 use poke_engine::engine::items::Items;
 use poke_engine::engine::state::{MoveChoice, PokemonVolatileStatus, Terrain, Weather};
 use poke_engine::instruction::{Instruction, StateInstructions};
-use poke_engine::mcts::{perform_mcts, MctsResult, MctsSideResult};
-use poke_engine::mcts_threaded::perform_mcts_shared_tree;
+use poke_engine::mcts::{perform_mcts_with_stay_floor, MctsResult, MctsSideResult};
+use poke_engine::mcts_threaded::perform_mcts_shared_tree_with_stay_floor;
 use poke_engine::pokemon::PokemonName;
 use poke_engine::search::iterative_deepen_expectiminimax;
 use poke_engine::state::{
@@ -954,26 +954,46 @@ impl PyIterativeDeepeningResult {
 }
 
 #[pyfunction]
+#[pyo3(signature = (py_state, duration_ms, iterations=0, threads=1, opp_stay_floor=0.0))]
 fn mcts(
     py: Python<'_>,
     py_state: PyState,
     duration_ms: u64,
     mut iterations: u32,
     threads: usize,
+    opp_stay_floor: f32,
 ) -> PyResult<PyMctsResult> {
     let mut state: State = py_state.into();
     let duration = Duration::from_millis(duration_ms);
+    let stay_floor = if opp_stay_floor.is_nan() {
+        0.0
+    } else {
+        opp_stay_floor.clamp(0.0, 0.95)
+    };
     let mcts_result = py.detach(|| {
         let (s1_options, s2_options) = state.root_get_all_options();
         if s1_options.len() <= 1 {
             iterations = 100; // if there's only one option, force a quick exit
         }
         if threads > 1 {
-            perform_mcts_shared_tree(
-                &mut state, s1_options, s2_options, duration, iterations, threads,
+            perform_mcts_shared_tree_with_stay_floor(
+                &mut state,
+                s1_options,
+                s2_options,
+                duration,
+                iterations,
+                threads,
+                stay_floor,
             )
         } else {
-            perform_mcts(&mut state, s1_options, s2_options, duration, iterations)
+            perform_mcts_with_stay_floor(
+                &mut state,
+                s1_options,
+                s2_options,
+                duration,
+                iterations,
+                stay_floor,
+            )
         }
     });
 
