@@ -65,11 +65,103 @@ pub(crate) fn blend_rollout_eval(eval: f32, root_eval: f32, abs_weight: f32) -> 
     }
 }
 
-fn ucb1_with_c(total_score: f32, visits: u32, parent_visits: u32, c: f32) -> f32 {
+pub(crate) const ROOT_PAIR_WARMUP_VISITS: u32 = 12;
+pub(crate) const ROOT_PAIR_PRIOR_N: f32 = 8.0;
+pub(crate) const ROOT_S2_COUNTER_PROB: f32 = 0.20;
+
+pub(crate) fn root_minimax_alpha() -> f32 {
+    static A: OnceLock<f32> = OnceLock::new();
+    *A.get_or_init(|| {
+        std::env::var("POKE_ENGINE_ROOT_MINIMAX_ALPHA")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 0.50))
+            .unwrap_or(0.0)
+    })
+}
+
+pub(crate) fn sanitize_root_minimax_alpha(alpha: f32) -> f32 {
+    if alpha.is_nan() || !alpha.is_finite() {
+        0.0
+    } else {
+        alpha.clamp(0.0, 0.50)
+    }
+}
+
+pub(crate) fn effective_minimax_alpha(base_alpha: f32, best_mean: f32) -> f32 {
+    let taper = ((best_mean - 0.25) / 0.35).clamp(0.25, 1.25);
+    (base_alpha * taper).clamp(0.0, 0.625)
+}
+
+pub(crate) fn ucb1_with_c(total_score: f32, visits: u32, parent_visits: u32, c: f32) -> f32 {
     if visits == 0 {
         return f32::INFINITY;
     }
-    (total_score / visits as f32) + c * ((parent_visits as f32).ln() / visits as f32).sqrt()
+    (total_score / visits as f32) + c * ((parent_visits as f32).ln().max(0.0) / visits as f32).sqrt()
+}
+
+pub struct RootPairMatrix {
+    pub s1_len: usize,
+    pub s2_len: usize,
+    pub total_scores: Vec<f32>,
+    pub visits: Vec<u32>,
+}
+
+impl RootPairMatrix {
+    pub(crate) fn new(s1_len: usize, s2_len: usize) -> Self {
+        let len = s1_len * s2_len;
+        Self {
+            s1_len,
+            s2_len,
+            total_scores: vec![0.0; len],
+            visits: vec![0; len],
+        }
+    }
+
+    pub(crate) fn record(&mut self, s1_idx: usize, s2_idx: usize, score: f32) {
+        if s1_idx < self.s1_len && s2_idx < self.s2_len {
+            let idx = s1_idx * self.s2_len + s2_idx;
+            self.total_scores[idx] += score;
+            self.visits[idx] += 1;
+        }
+    }
+
+    pub(crate) fn worst_s1_score(&self, s1_idx: usize, fallback_mean: f32) -> f32 {
+        let base = s1_idx * self.s2_len;
+        let mut worst: Option<f32> = None;
+        for j in 0..self.s2_len {
+            let v = self.visits[base + j];
+            if v == 0 {
+                continue;
+            }
+            let shrunk = (self.total_scores[base + j] + ROOT_PAIR_PRIOR_N * fallback_mean)
+                / (v as f32 + ROOT_PAIR_PRIOR_N);
+            worst = Some(match worst {
+                Some(cur) => cur.min(shrunk),
+                None => shrunk,
+            });
+        }
+        worst.unwrap_or(fallback_mean)
+    }
+
+    pub(crate) fn best_counter_s2_ucb(&self, s1_idx: usize, parent_s1_visits: u32) -> usize {
+        let base = s1_idx * self.s2_len;
+        let c = ucb_exploration_c();
+        let pv = parent_s1_visits.max(1);
+        let mut best_idx = 0;
+        let mut best_val = f32::MIN;
+        for j in 0..self.s2_len {
+            let v = self.visits[base + j];
+            let s2_total = (v as f32 - self.total_scores[base + j]).max(0.0);
+            let val = ucb1_with_c(s2_total, v, pv, c);
+            if val > best_val {
+                best_val = val;
+                best_idx = j;
+            }
+        }
+        best_idx
+    }
 }
 
 #[derive(Debug)]
@@ -159,25 +251,94 @@ impl Node {
         children: &mut HashMap<(usize, usize, usize), Box<[Node]>>,
         rng: &mut impl Rng,
         opp_stay_floor: f32,
+        minimax_alpha: f32,
+        root_pairs: Option<&RootPairMatrix>,
     ) -> (*mut Node, usize, usize) {
         if self.s1_options.is_none() {
             let (s1_options, s2_options) = state.get_all_options();
             self.populate(s1_options, s2_options);
         }
 
-        let s1_mc_index = self.maximize_ucb_for_side(self.s1_options.as_ref().unwrap());
+        let s1_opts = self.s1_options.as_ref().unwrap();
         let s2_opts = self.s2_options.as_ref().unwrap();
-        let s2_mc_index = if self.root
-            && opp_stay_floor > 0.0
-            && s2_opts
-                .iter()
-                .any(|n| matches!(n.move_choice, MoveChoice::Switch(_)))
-            && rng.random::<f32>() < opp_stay_floor
-        {
-            self.maximize_ucb_for_side_stay_only(s2_opts)
-                .unwrap_or_else(|| self.maximize_ucb_for_side(s2_opts))
+        let (s1_mc_index, s2_mc_index) = if let (true, Some(rp)) = (self.root, root_pairs) {
+            let total_pairs = rp.s1_len * rp.s2_len;
+            if minimax_alpha > 0.0
+                && total_pairs > 0
+                && self.times_visited < (total_pairs as u32).saturating_mul(ROOT_PAIR_WARMUP_VISITS)
+            {
+                let idx = (self.times_visited as usize) % total_pairs;
+                (idx / rp.s2_len, idx % rp.s2_len)
+            } else if minimax_alpha > 0.0 {
+                let best_mean = s1_opts
+                    .iter()
+                    .filter(|n| n.visits > 0)
+                    .map(|n| n.total_score / n.visits as f32)
+                    .fold(None::<f32>, |acc, v| Some(acc.map_or(v, |c| c.max(v))))
+                    .unwrap_or(0.5);
+                let alpha_eff = effective_minimax_alpha(minimax_alpha, best_mean);
+                let c = ucb_exploration_c();
+                let pv = self.times_visited.max(1);
+                let mut chosen_s1 = 0;
+                let mut best_ucb = f32::MIN;
+                for (i, node) in s1_opts.iter().enumerate() {
+                    let val = if node.visits == 0 {
+                        f32::INFINITY
+                    } else {
+                        let mean = node.total_score / node.visits as f32;
+                        let worst = rp.worst_s1_score(i, mean);
+                        let blended = (1.0 - alpha_eff) * mean + alpha_eff * worst;
+                        blended + c * ((pv as f32).ln().max(0.0) / node.visits as f32).sqrt()
+                    };
+                    if val > best_ucb {
+                        best_ucb = val;
+                        chosen_s1 = i;
+                    }
+                }
+                let chosen_s2 = if rng.random::<f32>() < ROOT_S2_COUNTER_PROB {
+                    rp.best_counter_s2_ucb(chosen_s1, s1_opts[chosen_s1].visits.max(1))
+                } else if opp_stay_floor > 0.0
+                    && s2_opts
+                        .iter()
+                        .any(|n| matches!(n.move_choice, MoveChoice::Switch(_)))
+                    && rng.random::<f32>() < opp_stay_floor
+                {
+                    self.maximize_ucb_for_side_stay_only(s2_opts)
+                        .unwrap_or_else(|| self.maximize_ucb_for_side(s2_opts))
+                } else {
+                    self.maximize_ucb_for_side(s2_opts)
+                };
+                (chosen_s1, chosen_s2)
+            } else {
+                let s1_i = self.maximize_ucb_for_side(s1_opts);
+                let s2_i = if opp_stay_floor > 0.0
+                    && s2_opts
+                        .iter()
+                        .any(|n| matches!(n.move_choice, MoveChoice::Switch(_)))
+                    && rng.random::<f32>() < opp_stay_floor
+                {
+                    self.maximize_ucb_for_side_stay_only(s2_opts)
+                        .unwrap_or_else(|| self.maximize_ucb_for_side(s2_opts))
+                } else {
+                    self.maximize_ucb_for_side(s2_opts)
+                };
+                (s1_i, s2_i)
+            }
         } else {
-            self.maximize_ucb_for_side(s2_opts)
+            let s1_i = self.maximize_ucb_for_side(s1_opts);
+            let s2_i = if self.root
+                && opp_stay_floor > 0.0
+                && s2_opts
+                    .iter()
+                    .any(|n| matches!(n.move_choice, MoveChoice::Switch(_)))
+                && rng.random::<f32>() < opp_stay_floor
+            {
+                self.maximize_ucb_for_side_stay_only(s2_opts)
+                    .unwrap_or_else(|| self.maximize_ucb_for_side(s2_opts))
+            } else {
+                self.maximize_ucb_for_side(s2_opts)
+            };
+            (s1_i, s2_i)
         };
         let key = (self as *mut Node as usize, s1_mc_index, s2_mc_index);
         match children.get_mut(&key) {
@@ -185,7 +346,7 @@ impl Node {
                 let child_vec_ptr = child_vector as *mut Box<[Node]>;
                 let chosen_child = self.sample_node(child_vec_ptr, rng);
                 state.apply_instructions(&(*chosen_child).instructions.instruction_list);
-                (*chosen_child).selection(state, children, rng, 0.0)
+                (*chosen_child).selection(state, children, rng, 0.0, 0.0, None)
             }
             None => (self as *mut Node, s1_mc_index, s2_mc_index),
         }
@@ -261,7 +422,12 @@ impl Node {
         new_node_ptr
     }
 
-    pub unsafe fn backpropagate(&mut self, score: f32, state: &mut State) {
+    pub unsafe fn backpropagate(
+        &mut self,
+        score: f32,
+        state: &mut State,
+        root_pairs: Option<&mut RootPairMatrix>,
+    ) {
         self.times_visited += 1;
         if self.root {
             return;
@@ -277,8 +443,15 @@ impl Node {
         parent_s2_movenode.total_score += 1.0 - score;
         parent_s2_movenode.visits += 1;
 
+        let mut rp = root_pairs;
+        if (*self.parent).root {
+            if let Some(m) = rp.as_deref_mut() {
+                m.record(self.s1_choice as usize, self.s2_choice as usize, score);
+            }
+        }
+
         state.reverse_instructions(&self.instructions.instruction_list);
-        (*self.parent).backpropagate(score, state);
+        (*self.parent).backpropagate(score, state, rp);
     }
 
     pub fn rollout(&mut self, state: &mut State, root_eval: &f32) -> f32 {
@@ -348,12 +521,22 @@ fn mcts_iteration(
     children: &mut HashMap<(usize, usize, usize), Box<[Node]>>,
     rng: &mut impl Rng,
     opp_stay_floor: f32,
+    minimax_alpha: f32,
+    root_pairs: &mut Option<RootPairMatrix>,
 ) {
-    let (mut new_node, s1_move, s2_move) =
-        unsafe { root_node.selection(state, children, rng, opp_stay_floor) };
+    let (mut new_node, s1_move, s2_move) = unsafe {
+        root_node.selection(
+            state,
+            children,
+            rng,
+            opp_stay_floor,
+            minimax_alpha,
+            root_pairs.as_ref(),
+        )
+    };
     new_node = unsafe { (*new_node).expand(state, s1_move, s2_move, children, rng) };
     let rollout_result = unsafe { (*new_node).rollout(state, root_eval) };
-    unsafe { (*new_node).backpropagate(rollout_result, state) }
+    unsafe { (*new_node).backpropagate(rollout_result, state, root_pairs.as_mut()) }
 }
 
 enum SearchLimit {
@@ -368,6 +551,8 @@ fn run_mcts_loop(
     children: &mut HashMap<(usize, usize, usize), Box<[Node]>>,
     limit: SearchLimit,
     opp_stay_floor: f32,
+    minimax_alpha: f32,
+    root_pairs: &mut Option<RootPairMatrix>,
 ) {
     let mut rng = rng();
     let start_time = Instant::now();
@@ -380,6 +565,8 @@ fn run_mcts_loop(
                 children,
                 &mut rng,
                 opp_stay_floor,
+                minimax_alpha,
+                root_pairs,
             );
         }
         if root_node.times_visited >= 10_000_000 {
@@ -425,7 +612,35 @@ pub fn perform_mcts_with_stay_floor(
     max_iterations: u32,
     opp_stay_floor: f32,
 ) -> MctsResult {
+    perform_mcts_with_options(
+        state,
+        side_one_options,
+        side_two_options,
+        max_time,
+        max_iterations,
+        opp_stay_floor,
+        root_minimax_alpha(),
+    )
+}
+
+pub fn perform_mcts_with_options(
+    state: &mut State,
+    side_one_options: Vec<MoveChoice>,
+    side_two_options: Vec<MoveChoice>,
+    max_time: Duration,
+    max_iterations: u32,
+    opp_stay_floor: f32,
+    minimax_alpha: f32,
+) -> MctsResult {
     let opp_stay_floor = sanitize_opp_stay_floor(opp_stay_floor);
+    let minimax_alpha = sanitize_root_minimax_alpha(minimax_alpha);
+    let s1_len = side_one_options.len();
+    let s2_len = side_two_options.len();
+    let mut root_pairs = if minimax_alpha > 0.0 && s1_len > 1 && s2_len > 1 {
+        Some(RootPairMatrix::new(s1_len, s2_len))
+    } else {
+        None
+    };
     let mut root_node = Node::new();
     unsafe {
         root_node.populate(side_one_options, side_two_options);
@@ -446,6 +661,8 @@ pub fn perform_mcts_with_stay_floor(
         &mut children,
         search_limit,
         opp_stay_floor,
+        minimax_alpha,
+        &mut root_pairs,
     );
 
     let result = MctsResult {
@@ -652,5 +869,38 @@ mod tests {
             shared_share,
             stay_share(&base_shared)
         );
+    }
+
+    #[test]
+    fn sanitize_and_taper_root_minimax_alpha() {
+        assert_eq!(sanitize_root_minimax_alpha(f32::NAN), 0.0);
+        assert_eq!(sanitize_root_minimax_alpha(f32::INFINITY), 0.0);
+        assert_eq!(sanitize_root_minimax_alpha(-0.2), 0.0);
+        assert_eq!(sanitize_root_minimax_alpha(0.25), 0.25);
+        assert_eq!(sanitize_root_minimax_alpha(0.95), 0.50);
+
+        let behind = effective_minimax_alpha(0.25, 0.20);
+        let even = effective_minimax_alpha(0.25, 0.50);
+        let ahead = effective_minimax_alpha(0.25, 0.80);
+        assert!(behind < even && even < ahead, "{} < {} < {}", behind, even, ahead);
+        assert!((behind - 0.0625).abs() < 1e-5);
+        assert!((ahead - 0.3125).abs() < 1e-5);
+    }
+
+    #[test]
+    fn root_pair_matrix_tracks_worst_case_and_counter() {
+        let mut m = RootPairMatrix::new(2, 2);
+        // s1=0 beats s2=0 (1.0) but loses hard to s2=1 (0.0)
+        for _ in 0..40 {
+            m.record(0, 0, 1.0);
+            m.record(0, 1, 0.0);
+            // s1=1 gets 0.6 vs both s2 moves
+            m.record(1, 0, 0.6);
+            m.record(1, 1, 0.6);
+        }
+        let w0 = m.worst_s1_score(0, 0.5);
+        let w1 = m.worst_s1_score(1, 0.6);
+        assert!(w0 < 0.20 && w1 > 0.55, "w0={} w1={}", w0, w1);
+        assert_eq!(m.best_counter_s2_ucb(0, 80), 1);
     }
 }

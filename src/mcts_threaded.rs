@@ -113,6 +113,74 @@ struct PathStep {
     s2_index: usize,
 }
 
+pub(crate) struct SharedRootPairMatrix {
+    s1_len: usize,
+    s2_len: usize,
+    pair_scores: Vec<AtomicU32>,
+    pair_visits: Vec<AtomicU32>,
+    warmup_counter: AtomicU32,
+}
+
+impl SharedRootPairMatrix {
+    fn new(s1_len: usize, s2_len: usize) -> Self {
+        let len = s1_len * s2_len;
+        Self {
+            s1_len,
+            s2_len,
+            pair_scores: (0..len).map(|_| AtomicU32::new(0)).collect(),
+            pair_visits: (0..len).map(|_| AtomicU32::new(0)).collect(),
+            warmup_counter: AtomicU32::new(0),
+        }
+    }
+
+    fn record(&self, s1_idx: usize, s2_idx: usize, score: f32) {
+        if s1_idx < self.s1_len && s2_idx < self.s2_len {
+            let idx = s1_idx * self.s2_len + s2_idx;
+            self.pair_scores[idx]
+                .fetch_add((score * SCORE_SCALE).round() as u32, Ordering::Relaxed);
+            self.pair_visits[idx].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn worst_s1_score(&self, s1_idx: usize, fallback_mean: f32) -> f32 {
+        let base = s1_idx * self.s2_len;
+        let prior_n = crate::mcts::ROOT_PAIR_PRIOR_N;
+        let mut worst: Option<f32> = None;
+        for j in 0..self.s2_len {
+            let v = self.pair_visits[base + j].load(Ordering::Relaxed);
+            if v == 0 {
+                continue;
+            }
+            let s = self.pair_scores[base + j].load(Ordering::Relaxed) as f32 / SCORE_SCALE;
+            let shrunk = (s + prior_n * fallback_mean) / (v as f32 + prior_n);
+            worst = Some(match worst {
+                Some(cur) => cur.min(shrunk),
+                None => shrunk,
+            });
+        }
+        worst.unwrap_or(fallback_mean)
+    }
+
+    fn best_counter_s2_ucb(&self, s1_idx: usize, parent_s1_visits: u32) -> usize {
+        let base = s1_idx * self.s2_len;
+        let c = crate::mcts::ucb_exploration_c();
+        let pv = parent_s1_visits.max(1);
+        let mut best_idx = 0;
+        let mut best_val = f32::MIN;
+        for j in 0..self.s2_len {
+            let v = self.pair_visits[base + j].load(Ordering::Relaxed);
+            let s = self.pair_scores[base + j].load(Ordering::Relaxed) as f32 / SCORE_SCALE;
+            let s2_total = (v as f32 - s).max(0.0);
+            let val = crate::mcts::ucb1_with_c(s2_total, v, pv, c);
+            if val > best_val {
+                best_val = val;
+                best_idx = j;
+            }
+        }
+        best_idx
+    }
+}
+
 pub struct Node {
     root: bool,
     instructions: StateInstructions,
@@ -165,6 +233,8 @@ impl Node {
         state: &State,
         rng: &mut R,
         opp_stay_floor: f32,
+        minimax_alpha: f32,
+        root_pairs: Option<&SharedRootPairMatrix>,
     ) -> (usize, usize) {
         let options = self.ensure_options(state);
         let parent_visits = self
@@ -172,6 +242,68 @@ impl Node {
             .load(Ordering::Acquire)
             .saturating_add(self.virtual_losses.load(Ordering::Acquire).max(0) as u32)
             .max(1);
+        if let (true, Some(rp)) = (self.root, root_pairs) {
+            let total_pairs = rp.s1_len * rp.s2_len;
+            let warmup_cap = (total_pairs as u32).saturating_mul(crate::mcts::ROOT_PAIR_WARMUP_VISITS);
+            if minimax_alpha > 0.0 && total_pairs > 0 {
+                let w = rp.warmup_counter.load(Ordering::Relaxed);
+                if w < warmup_cap {
+                    let ticket = rp.warmup_counter.fetch_add(1, Ordering::Relaxed);
+                    if ticket < warmup_cap {
+                        let idx = (ticket as usize) % total_pairs;
+                        return (idx / rp.s2_len, idx % rp.s2_len);
+                    }
+                }
+                let best_mean = options
+                    .s1
+                    .iter()
+                    .filter_map(|n| {
+                        let v = n.visits.load(Ordering::Acquire);
+                        if v == 0 {
+                            None
+                        } else {
+                            Some(n.total_score_f32() / v as f32)
+                        }
+                    })
+                    .fold(None::<f32>, |acc, v| Some(acc.map_or(v, |c| c.max(v))))
+                    .unwrap_or(0.5);
+                let alpha_eff = crate::mcts::effective_minimax_alpha(minimax_alpha, best_mean);
+                let c = crate::mcts::ucb_exploration_c();
+                let mut chosen_s1 = 0;
+                let mut best_ucb = f32::MIN;
+                for (i, node) in options.s1.iter().enumerate() {
+                    let v = node.visits.load(Ordering::Acquire);
+                    let val = if v == 0 {
+                        f32::INFINITY
+                    } else {
+                        let mean = node.total_score_f32() / v as f32;
+                        let worst = rp.worst_s1_score(i, mean);
+                        let blended = (1.0 - alpha_eff) * mean + alpha_eff * worst;
+                        blended + c * ((parent_visits as f32).ln().max(0.0) / v as f32).sqrt()
+                    };
+                    if val > best_ucb {
+                        best_ucb = val;
+                        chosen_s1 = i;
+                    }
+                }
+                let s1_v = options.s1[chosen_s1].visits.load(Ordering::Acquire).max(1);
+                let chosen_s2 = if rng.random::<f32>() < crate::mcts::ROOT_S2_COUNTER_PROB {
+                    rp.best_counter_s2_ucb(chosen_s1, s1_v)
+                } else if opp_stay_floor > 0.0
+                    && options
+                        .s2
+                        .iter()
+                        .any(|n| matches!(n.move_choice, MoveChoice::Switch(_)))
+                    && rng.random::<f32>() < opp_stay_floor
+                {
+                    self.maximize_ucb_for_side_stay_only(&options.s2, parent_visits)
+                        .unwrap_or_else(|| self.maximize_ucb_for_side(&options.s2, parent_visits))
+                } else {
+                    self.maximize_ucb_for_side(&options.s2, parent_visits)
+                };
+                return (chosen_s1, chosen_s2);
+            }
+        }
         let s1_index = self.maximize_ucb_for_side(&options.s1, parent_visits);
         let s2_index = if self.root
             && opp_stay_floor > 0.0
@@ -196,6 +328,8 @@ impl Node {
         children: &ChildMap,
         path: &mut Vec<PathStep>,
         opp_stay_floor: f32,
+        minimax_alpha: f32,
+        root_pairs: Option<&SharedRootPairMatrix>,
     ) -> (*const Node, usize, usize) {
         // raw pointers walk both the root (a standalone Arc<Node>) and children
         // (Nodes living inside a branch's Arc<[Node]>) uniformly. every node is
@@ -204,8 +338,11 @@ impl Node {
         let mut current: *const Node = Arc::as_ptr(root);
         loop {
             let node = unsafe { &*current };
-            let (s1_index, s2_index) =
-                node.select_move_pair(state, rng, if node.root { opp_stay_floor } else { 0.0 });
+            let (s1_index, s2_index) = if node.root {
+                node.select_move_pair(state, rng, opp_stay_floor, minimax_alpha, root_pairs)
+            } else {
+                node.select_move_pair(state, rng, 0.0, 0.0, None)
+            };
             let options = node.options.get().expect("options set during selection");
 
             let key = (node.as_key(), s1_index, s2_index);
@@ -341,7 +478,13 @@ impl Node {
     // walk `path` in reverse, updating visit counts and scores,
     // removes virtual losses, and reverse-applying instructions to restore `state` to how it
     // was in the root
-    fn backpropagate(path: &[PathStep], leaf: &Node, score: f32, state: &mut State) {
+    fn backpropagate(
+        path: &[PathStep],
+        leaf: &Node,
+        score: f32,
+        state: &mut State,
+        root_pairs: Option<&SharedRootPairMatrix>,
+    ) {
         leaf.times_visited.fetch_add(1, Ordering::AcqRel);
 
         for step in path.iter().rev() {
@@ -351,6 +494,11 @@ impl Node {
             options.s1[step.s1_index].remove_virtual_loss();
             options.s2[step.s2_index].add_result(1.0 - score);
             options.s2[step.s2_index].remove_virtual_loss();
+            if parent.root {
+                if let Some(rp) = root_pairs {
+                    rp.record(step.s1_index, step.s2_index, score);
+                }
+            }
             parent.times_visited.fetch_add(1, Ordering::AcqRel);
             child.virtual_losses.fetch_sub(1, Ordering::AcqRel);
             state.reverse_instructions(&child.instructions.instruction_list);
@@ -366,11 +514,21 @@ fn mcts_iteration<R: Rng + ?Sized>(
     children: &ChildMap,
     path: &mut Vec<PathStep>,
     opp_stay_floor: f32,
+    minimax_alpha: f32,
+    root_pairs: Option<&SharedRootPairMatrix>,
 ) {
     path.clear();
 
-    let (leaf, s1_index, s2_index) =
-        Node::selection(root, state, rng, children, path, opp_stay_floor);
+    let (leaf, s1_index, s2_index) = Node::selection(
+        root,
+        state,
+        rng,
+        children,
+        path,
+        opp_stay_floor,
+        minimax_alpha,
+        root_pairs,
+    );
     let leaf = unsafe { &*leaf };
 
     let options = leaf.options.get().expect("options set during selection");
@@ -391,7 +549,7 @@ fn mcts_iteration<R: Rng + ?Sized>(
 
             let score = child.rollout(state, root_eval);
 
-            Node::backpropagate(path, child, score, state);
+            Node::backpropagate(path, child, score, state, root_pairs);
         }
 
         // if expansion returns None,
@@ -405,7 +563,7 @@ fn mcts_iteration<R: Rng + ?Sized>(
 
             let score = leaf.rollout(state, root_eval);
 
-            Node::backpropagate(path, leaf, score, state);
+            Node::backpropagate(path, leaf, score, state, root_pairs);
         }
     }
 }
@@ -424,10 +582,13 @@ fn run_mcts_loop(
     deadline: Instant,
     search_limit: SearchLimit,
     opp_stay_floor: f32,
+    minimax_alpha: f32,
+    root_pairs: Option<Arc<SharedRootPairMatrix>>,
 ) {
     let mut rng = rng();
     let mut path = Vec::with_capacity(16);
     let mut current_iterations = started_iterations.load(Ordering::Acquire);
+    let rp_ref = root_pairs.as_deref();
     loop {
         for _ in 0..1000 {
             mcts_iteration(
@@ -438,6 +599,8 @@ fn run_mcts_loop(
                 &children,
                 &mut path,
                 opp_stay_floor,
+                minimax_alpha,
+                rp_ref,
             );
             current_iterations = started_iterations.fetch_add(1, Ordering::AcqRel);
         }
@@ -487,7 +650,37 @@ pub fn perform_mcts_shared_tree_with_stay_floor(
     worker_count: usize,
     opp_stay_floor: f32,
 ) -> MctsResult {
+    perform_mcts_shared_tree_with_options(
+        state,
+        side_one_options,
+        side_two_options,
+        max_time,
+        max_iterations,
+        worker_count,
+        opp_stay_floor,
+        crate::mcts::root_minimax_alpha(),
+    )
+}
+
+pub fn perform_mcts_shared_tree_with_options(
+    state: &mut State,
+    side_one_options: Vec<MoveChoice>,
+    side_two_options: Vec<MoveChoice>,
+    max_time: Duration,
+    max_iterations: u32,
+    worker_count: usize,
+    opp_stay_floor: f32,
+    minimax_alpha: f32,
+) -> MctsResult {
     let opp_stay_floor = crate::mcts::sanitize_opp_stay_floor(opp_stay_floor);
+    let minimax_alpha = crate::mcts::sanitize_root_minimax_alpha(minimax_alpha);
+    let s1_len = side_one_options.len();
+    let s2_len = side_two_options.len();
+    let root_pairs = if minimax_alpha > 0.0 && s1_len > 1 && s2_len > 1 {
+        Some(Arc::new(SharedRootPairMatrix::new(s1_len, s2_len)))
+    } else {
+        None
+    };
     let root_eval = evaluate(state);
     let deadline = Instant::now() + max_time;
     let root = Node::new_root(side_one_options, side_two_options);
@@ -501,6 +694,7 @@ pub fn perform_mcts_shared_tree_with_stay_floor(
             let root = root.clone();
             let started_iterations = started_iterations.clone();
             let children = children.clone();
+            let root_pairs = root_pairs.clone();
             let mut worker_state = state.clone();
             let search_limit = if max_iterations > 0 {
                 SearchLimit::Iterations(max_iterations)
@@ -517,6 +711,8 @@ pub fn perform_mcts_shared_tree_with_stay_floor(
                     deadline,
                     search_limit,
                     opp_stay_floor,
+                    minimax_alpha,
+                    root_pairs,
                 );
             });
         }
