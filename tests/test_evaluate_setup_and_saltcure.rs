@@ -168,9 +168,11 @@ fn test_ndw_calm_mind_iron_defense_moonlight_outweighs_salt_cure_chip() {
     s_cm1.side_two.special_attack_boost = 1;
     s_cm1.side_two.special_defense_boost = 1;
     let cm1_cost = eval_0 - evaluate(&s_cm1);
+    // In this 1v1 fixture vs pure-physical Garganacl (0 special attackers remaining),
+    // +1 SpD is discounted to 0.25x while +1 SpA & synergies keep CM threatening (+4/+4/+6 >= 350).
     assert!(
-        cm1_cost >= 55.0,
-        "Expected +1/+1 CM NDW threat >= 55.0, got {}",
+        cm1_cost >= 35.0,
+        "Expected +1/+1 CM NDW threat >= 35.0, got {}",
         cm1_cost
     );
 

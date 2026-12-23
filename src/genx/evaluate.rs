@@ -1019,6 +1019,19 @@ fn evaluate_substitute(side: &Side, opp_side: &Side, pkmn: &Pokemon) -> f32 {
     SUBSTITUTE * hp_scale * bypass_scale
 }
 
+fn side_has_living_category(side: &Side, check_physical: bool) -> bool {
+    let mut iter = side.pokemon.into_iter();
+    while let Some(p) = iter.next() {
+        if iter.pokemon_index != side.active_index && p.hp > 0 {
+            let (uses_atk, uses_spa) = attacking_category_usage(p, side);
+            if (check_physical && uses_atk) || (!check_physical && uses_spa) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn evaluate_active_boosts_with_haze_scale(
     side: &Side,
     opp_side: &Side,
@@ -1037,30 +1050,54 @@ fn evaluate_active_boosts_with_haze_scale(
         1.0
     };
     let (uses_atk, uses_spa) = attacking_category_usage(pokemon, side);
+    let (opp_uses_atk, opp_uses_spa) = attacking_category_usage(opp_active, opp_side);
     let atk_cat = if uses_atk { 1.0 } else { 0.0 };
     let spa_cat = if uses_spa { 1.0 } else { 0.0 };
     let (off_unaware_scale, def_unaware_scale) =
         active_unaware_boost_scales(side, pokemon, opp_side);
 
-    let def_scale = if side.defense_boost > 0 && opp_ignores_def_boosts(opp_active, pokemon) {
-        0.25
-    } else {
-        1.0
-    } * if side.defense_boost > 0 {
-        hz * walled * def_unaware_scale
-    } else {
-        1.0
-    };
-    let spd_scale = if side.special_defense_boost > 0 && opp_ignores_spd_boosts(opp_active, pokemon)
-    {
-        0.25
-    } else {
-        1.0
-    } * if side.special_defense_boost > 0 {
-        hz * walled * def_unaware_scale
-    } else {
-        1.0
-    };
+    let opp_pure_special = opp_uses_spa && !opp_uses_atk;
+    let opp_pure_physical = opp_uses_atk && !opp_uses_spa;
+
+    let mut def_mult: f32 = 1.0;
+    if side.defense_boost > 0 {
+        if opp_pure_special {
+            def_mult = def_mult.min(if side_has_living_category(opp_side, true) {
+                0.50
+            } else {
+                0.25
+            });
+        }
+        if opp_ignores_def_boosts(opp_active, pokemon) {
+            def_mult = def_mult.min(0.25);
+        }
+    }
+    let def_scale = def_mult
+        * if side.defense_boost > 0 {
+            hz * walled * def_unaware_scale
+        } else {
+            1.0
+        };
+
+    let mut spd_mult: f32 = 1.0;
+    if side.special_defense_boost > 0 {
+        if opp_pure_physical {
+            spd_mult = spd_mult.min(if side_has_living_category(opp_side, false) {
+                0.50
+            } else {
+                0.25
+            });
+        }
+        if opp_ignores_spd_boosts(opp_active, pokemon) {
+            spd_mult = spd_mult.min(0.25);
+        }
+    }
+    let spd_scale = spd_mult
+        * if side.special_defense_boost > 0 {
+            hz * walled * def_unaware_scale
+        } else {
+            1.0
+        };
     let atk_scale = atk_cat
         * if side.attack_boost > 0 {
             hz * walled * off_unaware_scale
@@ -2415,5 +2452,153 @@ mod bucket_b_lever_tests {
         assert!(s05 < s15 && s15 < s50 && s50 < POKEMON_HP);
         // Finishing a 15% mon yields strictly higher swing than linear
         assert!(s15 > 15.0);
+    }
+
+    #[test]
+    fn def_boost_discounted_vs_pure_special_attacker() {
+        use crate::choices::Choice;
+        use crate::pokemon::PokemonName;
+        use crate::state::Move;
+        let mk_mv = |id: Choices, move_type: PokemonType, category: MoveCategory| {
+            let mut mv = Move::default();
+            mv.id = id;
+            mv.pp = 16;
+            mv.choice = Choice {
+                move_type,
+                category,
+                ..Default::default()
+            };
+            mv
+        };
+        let mut side = Side::default();
+        side.defense_boost = 1;
+        side.attack_boost = 1;
+        let me = side.get_active();
+        me.id = PokemonName::DONDOZO;
+        me.moves.m1 = mk_mv(Choices::WATERFALL, PokemonType::WATER, MoveCategory::Physical);
+        me.moves.m2 = mk_mv(Choices::REST, PokemonType::PSYCHIC, MoveCategory::Status);
+
+        let mut opp_phys = Side::default();
+        for i in 1..6 {
+            opp_phys.pokemon.pkmn[i].hp = 0;
+        }
+        opp_phys.get_active().moves.m1 =
+            mk_mv(Choices::EARTHQUAKE, PokemonType::GROUND, MoveCategory::Physical);
+
+        let mut opp_spec = Side::default();
+        for i in 1..6 {
+            opp_spec.pokemon.pkmn[i].hp = 0;
+        }
+        opp_spec.get_active().moves.m1 =
+            mk_mv(Choices::TERASTARSTORM, PokemonType::NORMAL, MoveCategory::Special);
+
+        let vs_phys = evaluate_active_boosts(&side, &opp_phys, side.get_active_immutable());
+        let vs_spec = evaluate_active_boosts(&side, &opp_spec, side.get_active_immutable());
+        assert!(
+            vs_spec < vs_phys * 0.70,
+            "expected +1/+1 Curse discounted vs pure special: vs_phys={} vs_spec={}",
+            vs_phys,
+            vs_spec
+        );
+
+        // Living physical attacker on bench lifts discount from 0.25 -> 0.50
+        let mut opp_spec_with_phys_bench = opp_spec.clone();
+        opp_spec_with_phys_bench.pokemon.pkmn[1].hp = 300;
+        opp_spec_with_phys_bench.pokemon.pkmn[1].maxhp = 300;
+        opp_spec_with_phys_bench.pokemon.pkmn[1].moves.m1 =
+            mk_mv(Choices::EARTHQUAKE, PokemonType::GROUND, MoveCategory::Physical);
+        let vs_spec_bench = evaluate_active_boosts(
+            &side,
+            &opp_spec_with_phys_bench,
+            side.get_active_immutable(),
+        );
+        assert!(
+            vs_spec_bench > vs_spec && vs_spec_bench < vs_phys,
+            "expected bench phys attacker 0.50 between 0.25 and 1.0: spec={} bench={} phys={}",
+            vs_spec,
+            vs_spec_bench,
+            vs_phys
+        );
+    }
+
+    #[test]
+    fn spd_boost_discounted_vs_pure_physical_attacker() {
+        use crate::choices::Choice;
+        use crate::pokemon::PokemonName;
+        use crate::state::Move;
+        let mk_mv = |id: Choices, move_type: PokemonType, category: MoveCategory| {
+            let mut mv = Move::default();
+            mv.id = id;
+            mv.pp = 16;
+            mv.choice = Choice {
+                move_type,
+                category,
+                ..Default::default()
+            };
+            mv
+        };
+        let mut side = Side::default();
+        side.special_defense_boost = 1;
+        side.special_attack_boost = 1;
+        let me = side.get_active();
+        me.id = PokemonName::CLODSIRE;
+        me.moves.m1 = mk_mv(Choices::FLAMETHROWER, PokemonType::FIRE, MoveCategory::Special);
+
+        let mut opp_spec = Side::default();
+        for i in 1..6 {
+            opp_spec.pokemon.pkmn[i].hp = 0;
+        }
+        opp_spec.get_active().moves.m1 =
+            mk_mv(Choices::ICEBEAM, PokemonType::ICE, MoveCategory::Special);
+
+        let mut opp_phys = Side::default();
+        for i in 1..6 {
+            opp_phys.pokemon.pkmn[i].hp = 0;
+        }
+        opp_phys.get_active().moves.m1 =
+            mk_mv(Choices::EARTHQUAKE, PokemonType::GROUND, MoveCategory::Physical);
+
+        let vs_spec = evaluate_active_boosts(&side, &opp_spec, side.get_active_immutable());
+        let vs_phys = evaluate_active_boosts(&side, &opp_phys, side.get_active_immutable());
+        assert!(
+            vs_phys < vs_spec * 0.70,
+            "expected +1/+1 CM discounted vs pure physical: vs_spec={} vs_phys={}",
+            vs_spec,
+            vs_phys
+        );
+    }
+
+    #[test]
+    fn mixed_attacker_keeps_full_def_and_spd_boost_value() {
+        use crate::choices::Choice;
+        use crate::pokemon::PokemonName;
+        use crate::state::Move;
+        let mk_mv = |id: Choices, move_type: PokemonType, category: MoveCategory| {
+            let mut mv = Move::default();
+            mv.id = id;
+            mv.pp = 16;
+            mv.choice = Choice {
+                move_type,
+                category,
+                ..Default::default()
+            };
+            mv
+        };
+        let mut side = Side::default();
+        side.defense_boost = 1;
+        side.special_defense_boost = 1;
+        let me = side.get_active();
+        me.id = PokemonName::DONDOZO;
+
+        let mut opp_mixed = Side::default();
+        opp_mixed.get_active().moves.m1 =
+            mk_mv(Choices::EARTHQUAKE, PokemonType::GROUND, MoveCategory::Physical);
+        opp_mixed.get_active().moves.m2 =
+            mk_mv(Choices::ICEBEAM, PokemonType::ICE, MoveCategory::Special);
+
+        let opp_none = Side::default();
+        let vs_mixed = evaluate_active_boosts(&side, &opp_mixed, side.get_active_immutable());
+        let vs_none = evaluate_active_boosts(&side, &opp_none, side.get_active_immutable());
+        assert!((vs_mixed - vs_none).abs() < 1e-4, "mixed={} none={}", vs_mixed, vs_none);
     }
 }
