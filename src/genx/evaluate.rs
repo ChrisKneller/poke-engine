@@ -410,10 +410,11 @@ pub fn speed_relevance_with_scale(pokemon: &Pokemon, scale: f32) -> f32 {
     1.0 - scale * (1.0 - raw_rel)
 }
 
-pub fn evaluate_sleep_with_discount(pokemon: &Pokemon, discount: f32) -> f32 {
+pub fn evaluate_sleep_with_params(pokemon: &Pokemon, discount: f32, rest_scale: f32) -> f32 {
     let base = match pokemon.rest_turns {
         1 => 0.0,
-        2 => POKEMON_ASLEEP * 0.5,
+        2 => POKEMON_ASLEEP * 0.5 * rest_scale,
+        3 => POKEMON_ASLEEP * rest_scale,
         _ => POKEMON_ASLEEP,
     };
     if discount > 0.0
@@ -428,8 +429,24 @@ pub fn evaluate_sleep_with_discount(pokemon: &Pokemon, discount: f32) -> f32 {
     }
 }
 
+pub fn evaluate_sleep_with_discount(pokemon: &Pokemon, discount: f32) -> f32 {
+    evaluate_sleep_with_params(pokemon, discount, 1.0)
+}
+
+pub(crate) fn rest_sleep_scale() -> f32 {
+    static W: OnceLock<f32> = OnceLock::new();
+    *W.get_or_init(|| {
+        std::env::var("POKE_ENGINE_REST_SLEEP_SCALE")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.5, 3.0))
+            .unwrap_or(1.0)
+    })
+}
+
 fn evaluate_sleep(pokemon: &Pokemon) -> f32 {
-    evaluate_sleep_with_discount(pokemon, sleep_talk_discount())
+    evaluate_sleep_with_params(pokemon, sleep_talk_discount(), rest_sleep_scale())
 }
 
 pub fn evaluate_full_hp_shield_with_bonus(
@@ -564,6 +581,18 @@ pub(crate) fn pp_eval_scale() -> f32 {
     })
 }
 
+pub(crate) fn low_rec_pp_cliff() -> f32 {
+    static W: OnceLock<f32> = OnceLock::new();
+    *W.get_or_init(|| {
+        std::env::var("POKE_ENGINE_LOW_REC_PP_CLIFF")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 3.0))
+            .unwrap_or(0.0)
+    })
+}
+
 fn regen_cushion_scale() -> f32 {
     static W: OnceLock<f32> = OnceLock::new();
     *W.get_or_init(|| {
@@ -588,8 +617,8 @@ fn haze_boost_scale() -> f32 {
     })
 }
 
-pub fn evaluate_move_pp_with_scale(pokemon: &Pokemon, scale: f32) -> f32 {
-    if scale <= 0.0 {
+pub fn evaluate_move_pp_with_params(pokemon: &Pokemon, scale: f32, low_rec_cliff: f32) -> f32 {
+    if scale <= 0.0 && low_rec_cliff <= 0.0 {
         return evaluate_recovery_pp(pokemon);
     }
     let mut best_rec_pp: Option<i8> = None;
@@ -624,7 +653,21 @@ pub fn evaluate_move_pp_with_scale(pokemon: &Pokemon, scale: f32) -> f32 {
         0.0
     };
     let tot_deficit = 8.0 * ((1.0 + total_pp.min(12) as f32).ln() - 13.0_f32.ln());
-    scale * (rec_deficit + atk_deficit + tot_deficit)
+    let cliff_penalty = if low_rec_cliff > 0.0 {
+        match best_rec_pp {
+            Some(2) => -6.0 * low_rec_cliff,
+            Some(1) => -22.0 * low_rec_cliff,
+            Some(0) => -46.0 * low_rec_cliff,
+            _ => 0.0,
+        }
+    } else {
+        0.0
+    };
+    scale * (rec_deficit + atk_deficit + tot_deficit) + cliff_penalty
+}
+
+pub fn evaluate_move_pp_with_scale(pokemon: &Pokemon, scale: f32) -> f32 {
+    evaluate_move_pp_with_params(pokemon, scale, 0.0)
 }
 
 fn evaluate_pokemon(pokemon: &Pokemon, has_switch: bool) -> f32 {
@@ -655,7 +698,8 @@ fn evaluate_pokemon(pokemon: &Pokemon, has_switch: bool) -> f32 {
     }
 
     let pp_scale = pp_eval_scale();
-    if pp_scale <= 0.0 {
+    let rec_cliff = low_rec_pp_cliff();
+    if pp_scale <= 0.0 && rec_cliff <= 0.0 {
         score += evaluate_recovery_pp(pokemon);
     }
 
@@ -667,10 +711,10 @@ fn evaluate_pokemon(pokemon: &Pokemon, has_switch: bool) -> f32 {
 
     score += alive_bonus();
 
-    if pp_scale > 0.0 {
+    if pp_scale > 0.0 || rec_cliff > 0.0 {
         // Apply zero-anchored PP deficit post-clamp so full-PP mons are unchanged
         // and low-HP living mons never score below 0.0.
-        score = (score + evaluate_move_pp_with_scale(pokemon, pp_scale)).max(0.0);
+        score = (score + evaluate_move_pp_with_params(pokemon, pp_scale, rec_cliff)).max(0.0);
     }
 
     score
@@ -2247,10 +2291,42 @@ mod bucket_b_lever_tests {
         assert_eq!(sleep_talk_discount(), 0.0);
         assert_eq!(full_hp_shield_eval(), 0.0);
         assert_eq!(slow_speed_scale(), 0.0);
+        assert_eq!(low_rec_pp_cliff(), 0.0);
+        assert_eq!(rest_sleep_scale(), 1.0);
 
         let mut p = Pokemon::default();
         p.speed = 106;
         assert_eq!(speed_relevance_with_scale(&p, 0.0), 1.0);
+    }
+
+    #[test]
+    fn low_rec_pp_cliff_and_rest_sleep_scale_behave_cleanly() {
+        let mut p = Pokemon::default();
+        p.moves[&PokemonMoveIndex::M0].id = Choices::SLACKOFF;
+        p.moves[&PokemonMoveIndex::M0].choice.category = MoveCategory::Status;
+        p.moves[&PokemonMoveIndex::M0].pp = 3;
+        let base3 = evaluate_move_pp_with_params(&p, 1.5, 0.0);
+        assert!((evaluate_move_pp_with_params(&p, 1.5, 1.0) - base3).abs() < 1e-4);
+        p.moves[&PokemonMoveIndex::M0].pp = 2;
+        let base2 = evaluate_move_pp_with_params(&p, 1.5, 0.0);
+        assert!((evaluate_move_pp_with_params(&p, 1.5, 1.0) - (base2 - 6.0)).abs() < 1e-4);
+        p.moves[&PokemonMoveIndex::M0].pp = 1;
+        let base1 = evaluate_move_pp_with_params(&p, 1.5, 0.0);
+        assert!((evaluate_move_pp_with_params(&p, 1.5, 1.0) - (base1 - 22.0)).abs() < 1e-4);
+        p.moves[&PokemonMoveIndex::M0].pp = 0;
+        let base0 = evaluate_move_pp_with_params(&p, 1.5, 0.0);
+        assert!((evaluate_move_pp_with_params(&p, 1.5, 1.0) - (base0 - 46.0)).abs() < 1e-4);
+
+        let mut s = Pokemon::default();
+        s.status = PokemonStatus::SLEEP;
+        s.rest_turns = 3;
+        assert!((evaluate_sleep_with_params(&s, 0.0, 1.5) - (-37.5)).abs() < 1e-4);
+        s.rest_turns = 2;
+        assert!((evaluate_sleep_with_params(&s, 0.0, 1.5) - (-18.75)).abs() < 1e-4);
+        s.rest_turns = 1;
+        assert_eq!(evaluate_sleep_with_params(&s, 0.0, 1.5), 0.0);
+        s.rest_turns = 0;
+        assert_eq!(evaluate_sleep_with_params(&s, 0.0, 1.5), -25.0);
     }
 
     #[test]
