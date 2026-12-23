@@ -234,6 +234,7 @@ impl Node {
         rng: &mut R,
         opp_stay_floor: f32,
         minimax_alpha: f32,
+        gamma_eff: f32,
         root_pairs: Option<&SharedRootPairMatrix>,
     ) -> (usize, usize) {
         let options = self.ensure_options(state);
@@ -267,7 +268,8 @@ impl Node {
                     })
                     .fold(None::<f32>, |acc, v| Some(acc.map_or(v, |c| c.max(v))))
                     .unwrap_or(0.5);
-                let alpha_eff = crate::mcts::effective_minimax_alpha(minimax_alpha, best_mean);
+                let best_mean_prob = crate::mcts::inv_cara_utility(best_mean, gamma_eff);
+                let alpha_eff = crate::mcts::effective_minimax_alpha(minimax_alpha, best_mean_prob);
                 let c = crate::mcts::ucb_exploration_c();
                 let mut chosen_s1 = 0;
                 let mut best_ucb = f32::MIN;
@@ -329,6 +331,7 @@ impl Node {
         path: &mut Vec<PathStep>,
         opp_stay_floor: f32,
         minimax_alpha: f32,
+        gamma_eff: f32,
         root_pairs: Option<&SharedRootPairMatrix>,
     ) -> (*const Node, usize, usize) {
         // raw pointers walk both the root (a standalone Arc<Node>) and children
@@ -339,9 +342,16 @@ impl Node {
         loop {
             let node = unsafe { &*current };
             let (s1_index, s2_index) = if node.root {
-                node.select_move_pair(state, rng, opp_stay_floor, minimax_alpha, root_pairs)
+                node.select_move_pair(
+                    state,
+                    rng,
+                    opp_stay_floor,
+                    minimax_alpha,
+                    gamma_eff,
+                    root_pairs,
+                )
             } else {
-                node.select_move_pair(state, rng, 0.0, 0.0, None)
+                node.select_move_pair(state, rng, 0.0, 0.0, gamma_eff, None)
             };
             let options = node.options.get().expect("options set during selection");
 
@@ -485,21 +495,24 @@ impl Node {
         path: &[PathStep],
         leaf: &Node,
         score: f32,
+        gamma_eff: f32,
         state: &mut State,
         root_pairs: Option<&SharedRootPairMatrix>,
     ) {
         leaf.times_visited.fetch_add(1, Ordering::AcqRel);
+        let s1_score = crate::mcts::cara_utility(score, gamma_eff);
+        let s2_score = 1.0 - score;
 
         for step in path.iter().rev() {
             let (parent, child) = unsafe { (&*step.parent, &*step.child) };
             let options = parent.options.get().expect("path parent has options");
-            options.s1[step.s1_index].add_result(score);
+            options.s1[step.s1_index].add_result(s1_score);
             options.s1[step.s1_index].remove_virtual_loss();
-            options.s2[step.s2_index].add_result(1.0 - score);
+            options.s2[step.s2_index].add_result(s2_score);
             options.s2[step.s2_index].remove_virtual_loss();
             if parent.root {
                 if let Some(rp) = root_pairs {
-                    rp.record(step.s1_index, step.s2_index, score);
+                    rp.record(step.s1_index, step.s2_index, s1_score);
                 }
             }
             parent.times_visited.fetch_add(1, Ordering::AcqRel);
@@ -518,6 +531,7 @@ fn mcts_iteration<R: Rng + ?Sized>(
     path: &mut Vec<PathStep>,
     opp_stay_floor: f32,
     minimax_alpha: f32,
+    gamma_eff: f32,
     root_pairs: Option<&SharedRootPairMatrix>,
 ) {
     path.clear();
@@ -530,6 +544,7 @@ fn mcts_iteration<R: Rng + ?Sized>(
         path,
         opp_stay_floor,
         minimax_alpha,
+        gamma_eff,
         root_pairs,
     );
     let leaf = unsafe { &*leaf };
@@ -552,7 +567,7 @@ fn mcts_iteration<R: Rng + ?Sized>(
 
             let score = child.rollout(state, root_eval);
 
-            Node::backpropagate(path, child, score, state, root_pairs);
+            Node::backpropagate(path, child, score, gamma_eff, state, root_pairs);
         }
 
         // if expansion returns None,
@@ -566,7 +581,7 @@ fn mcts_iteration<R: Rng + ?Sized>(
 
             let score = leaf.rollout(state, root_eval);
 
-            Node::backpropagate(path, leaf, score, state, root_pairs);
+            Node::backpropagate(path, leaf, score, gamma_eff, state, root_pairs);
         }
     }
 }
@@ -586,6 +601,7 @@ fn run_mcts_loop(
     search_limit: SearchLimit,
     opp_stay_floor: f32,
     minimax_alpha: f32,
+    gamma_eff: f32,
     root_pairs: Option<Arc<SharedRootPairMatrix>>,
 ) {
     let mut rng = rng();
@@ -603,6 +619,7 @@ fn run_mcts_loop(
                 &mut path,
                 opp_stay_floor,
                 minimax_alpha,
+                gamma_eff,
                 rp_ref,
             );
             current_iterations = started_iterations.fetch_add(1, Ordering::AcqRel);
@@ -685,6 +702,8 @@ pub fn perform_mcts_shared_tree_with_options(
         None
     };
     let root_eval = evaluate(state);
+    let root_v = sigmoid(root_eval);
+    let gamma_eff = crate::mcts::effective_risk_gamma(crate::mcts::risk_gamma(), root_v);
     let deadline = Instant::now() + max_time;
     let root = Node::new_root(side_one_options, side_two_options);
     let started_iterations = Arc::new(AtomicU32::new(0));
@@ -715,6 +734,7 @@ pub fn perform_mcts_shared_tree_with_options(
                     search_limit,
                     opp_stay_floor,
                     minimax_alpha,
+                    gamma_eff,
                     root_pairs,
                 );
             });
@@ -726,10 +746,20 @@ pub fn perform_mcts_shared_tree_with_options(
         s1: options
             .s1
             .iter()
-            .map(|v| MctsSideResult {
-                move_choice: v.move_choice,
-                total_score: v.total_score_f32(),
-                visits: v.visits.load(Ordering::Acquire),
+            .map(|v| {
+                let visits = v.visits.load(Ordering::Acquire);
+                let raw_total = v.total_score_f32();
+                let total_score = if gamma_eff > 1e-4 && visits > 0 {
+                    let mean_u = raw_total / visits as f32;
+                    crate::mcts::inv_cara_utility(mean_u, gamma_eff) * visits as f32
+                } else {
+                    raw_total
+                };
+                MctsSideResult {
+                    move_choice: v.move_choice,
+                    total_score,
+                    visits,
+                }
             })
             .collect(),
         s2: options

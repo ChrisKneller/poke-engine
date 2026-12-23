@@ -15,6 +15,93 @@ use crate::state::{
     PokemonSideCondition, PokemonStatus, PokemonType, Side, SideReference, State, StateWeather,
 };
 use core::panic;
+use std::sync::OnceLock;
+
+fn prune_noop_moves() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("POKE_ENGINE_PRUNE_NOOP_MOVES")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false)
+    })
+}
+
+fn side_has_hazard_clear(side: &Side) -> bool {
+    let active = side.get_active_immutable();
+    for mv in active.moves.into_iter() {
+        if matches!(
+            mv.id,
+            Choices::DEFOG
+                | Choices::RAPIDSPIN
+                | Choices::TIDYUP
+                | Choices::MORTALSPIN
+                | Choices::COURTCHANGE
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_deterministic_noop_move(
+    side: &Side,
+    opp_side: &Side,
+    opp_can_clear: bool,
+    mc: &MoveChoice,
+) -> bool {
+    let mv_idx = match mc {
+        MoveChoice::Move(i) | MoveChoice::MoveTera(i) | MoveChoice::MoveMega(i) => i,
+        _ => return false,
+    };
+    let active = side.get_active_immutable();
+    let mv_id = active.moves[mv_idx].id;
+    match mv_id {
+        Choices::SLEEPTALK => active.status != PokemonStatus::SLEEP,
+        Choices::REST => active.status == PokemonStatus::SLEEP,
+        Choices::STEALTHROCK => opp_side.side_conditions.stealth_rock > 0 && !opp_can_clear,
+        Choices::SPIKES => opp_side.side_conditions.spikes >= 3 && !opp_can_clear,
+        Choices::TOXICSPIKES => opp_side.side_conditions.toxic_spikes >= 2 && !opp_can_clear,
+        Choices::STICKYWEB => opp_side.side_conditions.sticky_web > 0 && !opp_can_clear,
+        Choices::CURSE => {
+            !active.has_type(&PokemonType::GHOST)
+                && side.attack_boost >= 6
+                && side.defense_boost >= 6
+        }
+        Choices::SWORDSDANCE => side.attack_boost >= 6,
+        Choices::NASTYPLOT => side.special_attack_boost >= 6,
+        Choices::CALMMIND => side.special_attack_boost >= 6 && side.special_defense_boost >= 6,
+        Choices::IRONDEFENSE | Choices::ACIDARMOR => side.defense_boost >= 6,
+        Choices::AMNESIA => side.special_defense_boost >= 6,
+        Choices::AGILITY | Choices::ROCKPOLISH => side.speed_boost >= 6,
+        _ => false,
+    }
+}
+
+pub(crate) fn filter_deterministic_noops(side: &Side, opp_side: &Side, options: &mut Vec<MoveChoice>) {
+    if options.len() <= 1 || side.volatile_statuses.contains(&PokemonVolatileStatus::ENCORE) {
+        return;
+    }
+    let active = side.get_active_immutable();
+    let total_pp: i16 = active
+        .moves
+        .into_iter()
+        .filter(|m| m.id != Choices::NONE)
+        .map(|m| m.pp as i16)
+        .sum();
+    if total_pp <= 12 {
+        return;
+    }
+    let opp_can_clear = side_has_hazard_clear(opp_side);
+    let kept: Vec<MoveChoice> = options
+        .iter()
+        .copied()
+        .filter(|mc| !is_deterministic_noop_move(side, opp_side, opp_can_clear, mc))
+        .collect();
+    if !kept.is_empty() && kept.len() < options.len() {
+        *options = kept;
+    }
+}
 
 fn common_pkmn_stat_calc(stat: u16, ev: u16, level: u16) -> u16 {
     // 31 IV always used
@@ -1441,6 +1528,11 @@ impl State {
             }
         }
 
+        if prune_noop_moves() {
+            filter_deterministic_noops(&self.side_one, &self.side_two, &mut side_one_options);
+            filter_deterministic_noops(&self.side_two, &self.side_one, &mut side_two_options);
+        }
+
         if side_one_options.len() == 0 {
             side_one_options.push(MoveChoice::None);
         }
@@ -1682,5 +1774,65 @@ impl State {
         */
         self.set_damage_dealt_flag();
         self.set_last_used_move_flag();
+    }
+}
+
+#[cfg(test)]
+mod noop_tests {
+    use super::*;
+
+    #[test]
+    fn filter_deterministic_noops_prunes_and_respects_guards() {
+        let s = State::default();
+        let mut s = s;
+        let p = s.side_one.get_active();
+        p.status = PokemonStatus::NONE;
+        p.moves.m0.id = Choices::WATERFALL;
+        p.moves.m0.pp = 16;
+        p.moves.m1.id = Choices::SLEEPTALK;
+        p.moves.m1.pp = 16;
+        p.moves.m2.id = Choices::CURSE;
+        p.moves.m2.pp = 16;
+        p.moves.m3.id = Choices::STEALTHROCK;
+        p.moves.m3.pp = 16;
+        p.types = (PokemonType::WATER, PokemonType::TYPELESS);
+        s.side_one.attack_boost = 6;
+        s.side_one.defense_boost = 6;
+        s.side_two.side_conditions.stealth_rock = 1;
+
+        let mut opts = vec![
+            MoveChoice::Move(PokemonMoveIndex::M0),
+            MoveChoice::Move(PokemonMoveIndex::M1),
+            MoveChoice::Move(PokemonMoveIndex::M2),
+            MoveChoice::Move(PokemonMoveIndex::M3),
+        ];
+        filter_deterministic_noops(&s.side_one, &s.side_two, &mut opts);
+        assert_eq!(opts, vec![MoveChoice::Move(PokemonMoveIndex::M0)]);
+
+        // Low total PP <= 12 disables pruning to preserve PP-stall lines
+        s.side_one.get_active().moves.m0.pp = 3;
+        s.side_one.get_active().moves.m1.pp = 3;
+        s.side_one.get_active().moves.m2.pp = 3;
+        s.side_one.get_active().moves.m3.pp = 3;
+        let mut opts_pp = vec![
+            MoveChoice::Move(PokemonMoveIndex::M0),
+            MoveChoice::Move(PokemonMoveIndex::M1),
+        ];
+        filter_deterministic_noops(&s.side_one, &s.side_two, &mut opts_pp);
+        assert_eq!(opts_pp.len(), 2);
+
+        // Rest while asleep is pruned when PP > 12 and awake Sleep Talk is kept
+        let p = s.side_one.get_active();
+        p.status = PokemonStatus::SLEEP;
+        p.moves.m0.id = Choices::REST;
+        p.moves.m0.pp = 8;
+        p.moves.m1.id = Choices::SLEEPTALK;
+        p.moves.m1.pp = 16;
+        let mut opts_slp = vec![
+            MoveChoice::Move(PokemonMoveIndex::M0),
+            MoveChoice::Move(PokemonMoveIndex::M1),
+        ];
+        filter_deterministic_noops(&s.side_one, &s.side_two, &mut opts_slp);
+        assert_eq!(opts_slp, vec![MoveChoice::Move(PokemonMoveIndex::M1)]);
     }
 }

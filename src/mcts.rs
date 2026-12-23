@@ -94,6 +94,57 @@ pub(crate) fn effective_minimax_alpha(base_alpha: f32, best_mean: f32) -> f32 {
     (base_alpha * taper).clamp(0.0, 0.625)
 }
 
+pub(crate) fn risk_gamma() -> f32 {
+    static G: OnceLock<f32> = OnceLock::new();
+    *G.get_or_init(|| {
+        std::env::var("POKE_ENGINE_RISK_GAMMA")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 6.0))
+            .unwrap_or(0.0)
+    })
+}
+
+pub(crate) fn sanitize_risk_gamma(gamma: f32) -> f32 {
+    if gamma.is_nan() || !gamma.is_finite() {
+        0.0
+    } else {
+        gamma.clamp(0.0, 6.0)
+    }
+}
+
+pub(crate) fn effective_risk_gamma(base_gamma: f32, root_v: f32) -> f32 {
+    let g = sanitize_risk_gamma(base_gamma);
+    if g <= 0.0 {
+        return 0.0;
+    }
+    let taper = ((root_v - 0.30) / 0.20).clamp(0.0, 1.0);
+    (g * taper).clamp(0.0, 6.0)
+}
+
+pub(crate) fn cara_utility(v: f32, gamma: f32) -> f32 {
+    let vc = v.clamp(0.0, 1.0);
+    if gamma <= 1e-4 {
+        return vc;
+    }
+    let denom = 1.0 - (-gamma).exp();
+    if denom <= 1e-6 {
+        return vc;
+    }
+    ((1.0 - (-gamma * vc).exp()) / denom).clamp(0.0, 1.0)
+}
+
+pub(crate) fn inv_cara_utility(u: f32, gamma: f32) -> f32 {
+    let uc = u.clamp(0.0, 1.0);
+    if gamma <= 1e-4 {
+        return uc;
+    }
+    let denom = 1.0 - (-gamma).exp();
+    let inner = (1.0 - uc * denom).max(1e-7);
+    (-inner.ln() / gamma).clamp(0.0, 1.0)
+}
+
 pub(crate) fn ucb1_with_c(total_score: f32, visits: u32, parent_visits: u32, c: f32) -> f32 {
     if visits == 0 {
         return f32::INFINITY;
@@ -252,6 +303,7 @@ impl Node {
         rng: &mut impl Rng,
         opp_stay_floor: f32,
         minimax_alpha: f32,
+        gamma_eff: f32,
         root_pairs: Option<&RootPairMatrix>,
     ) -> (*mut Node, usize, usize) {
         if self.s1_options.is_none() {
@@ -276,7 +328,8 @@ impl Node {
                     .map(|n| n.total_score / n.visits as f32)
                     .fold(None::<f32>, |acc, v| Some(acc.map_or(v, |c| c.max(v))))
                     .unwrap_or(0.5);
-                let alpha_eff = effective_minimax_alpha(minimax_alpha, best_mean);
+                let best_mean_prob = inv_cara_utility(best_mean, gamma_eff);
+                let alpha_eff = effective_minimax_alpha(minimax_alpha, best_mean_prob);
                 let c = ucb_exploration_c();
                 let pv = self.times_visited.max(1);
                 let mut chosen_s1 = 0;
@@ -346,7 +399,7 @@ impl Node {
                 let child_vec_ptr = child_vector as *mut Box<[Node]>;
                 let chosen_child = self.sample_node(child_vec_ptr, rng);
                 state.apply_instructions(&(*chosen_child).instructions.instruction_list);
-                (*chosen_child).selection(state, children, rng, 0.0, 0.0, None)
+                (*chosen_child).selection(state, children, rng, 0.0, 0.0, gamma_eff, None)
             }
             None => (self as *mut Node, s1_mc_index, s2_mc_index),
         }
@@ -425,6 +478,7 @@ impl Node {
     pub unsafe fn backpropagate(
         &mut self,
         score: f32,
+        gamma_eff: f32,
         state: &mut State,
         root_pairs: Option<&mut RootPairMatrix>,
     ) {
@@ -433,25 +487,28 @@ impl Node {
             return;
         }
 
+        let s1_score = cara_utility(score, gamma_eff);
+        let s2_score = 1.0 - score;
+
         let parent_s1_movenode =
             &mut (*self.parent).s1_options.as_mut().unwrap()[self.s1_choice as usize];
-        parent_s1_movenode.total_score += score;
+        parent_s1_movenode.total_score += s1_score;
         parent_s1_movenode.visits += 1;
 
         let parent_s2_movenode =
             &mut (*self.parent).s2_options.as_mut().unwrap()[self.s2_choice as usize];
-        parent_s2_movenode.total_score += 1.0 - score;
+        parent_s2_movenode.total_score += s2_score;
         parent_s2_movenode.visits += 1;
 
         let mut rp = root_pairs;
         if (*self.parent).root {
             if let Some(m) = rp.as_deref_mut() {
-                m.record(self.s1_choice as usize, self.s2_choice as usize, score);
+                m.record(self.s1_choice as usize, self.s2_choice as usize, s1_score);
             }
         }
 
         state.reverse_instructions(&self.instructions.instruction_list);
-        (*self.parent).backpropagate(score, state, rp);
+        (*self.parent).backpropagate(score, gamma_eff, state, rp);
     }
 
     pub fn rollout(&mut self, state: &mut State, root_eval: &f32) -> f32 {
@@ -522,6 +579,7 @@ fn mcts_iteration(
     rng: &mut impl Rng,
     opp_stay_floor: f32,
     minimax_alpha: f32,
+    gamma_eff: f32,
     root_pairs: &mut Option<RootPairMatrix>,
 ) {
     let (mut new_node, s1_move, s2_move) = unsafe {
@@ -531,12 +589,13 @@ fn mcts_iteration(
             rng,
             opp_stay_floor,
             minimax_alpha,
+            gamma_eff,
             root_pairs.as_ref(),
         )
     };
     new_node = unsafe { (*new_node).expand(state, s1_move, s2_move, children, rng) };
     let rollout_result = unsafe { (*new_node).rollout(state, root_eval) };
-    unsafe { (*new_node).backpropagate(rollout_result, state, root_pairs.as_mut()) }
+    unsafe { (*new_node).backpropagate(rollout_result, gamma_eff, state, root_pairs.as_mut()) }
 }
 
 enum SearchLimit {
@@ -552,6 +611,7 @@ fn run_mcts_loop(
     limit: SearchLimit,
     opp_stay_floor: f32,
     minimax_alpha: f32,
+    gamma_eff: f32,
     root_pairs: &mut Option<RootPairMatrix>,
 ) {
     let mut rng = rng();
@@ -566,6 +626,7 @@ fn run_mcts_loop(
                 &mut rng,
                 opp_stay_floor,
                 minimax_alpha,
+                gamma_eff,
                 root_pairs,
             );
         }
@@ -649,6 +710,8 @@ pub fn perform_mcts_with_options(
     let mut children: HashMap<(usize, usize, usize), Box<[Node]>> = HashMap::new();
 
     let root_eval = evaluate(state);
+    let root_v = sigmoid(root_eval);
+    let gamma_eff = effective_risk_gamma(risk_gamma(), root_v);
     let search_limit = if max_iterations > 0 {
         SearchLimit::Iterations(max_iterations)
     } else {
@@ -662,6 +725,7 @@ pub fn perform_mcts_with_options(
         search_limit,
         opp_stay_floor,
         minimax_alpha,
+        gamma_eff,
         &mut root_pairs,
     );
 
@@ -671,10 +735,18 @@ pub fn perform_mcts_with_options(
             .as_ref()
             .unwrap()
             .iter()
-            .map(|v| MctsSideResult {
-                move_choice: v.move_choice.clone(),
-                total_score: v.total_score,
-                visits: v.visits,
+            .map(|v| {
+                let total_score = if gamma_eff > 1e-4 && v.visits > 0 {
+                    let mean_u = v.total_score / v.visits as f32;
+                    inv_cara_utility(mean_u, gamma_eff) * v.visits as f32
+                } else {
+                    v.total_score
+                };
+                MctsSideResult {
+                    move_choice: v.move_choice.clone(),
+                    total_score,
+                    visits: v.visits,
+                }
             })
             .collect(),
         s2: root_node
@@ -902,5 +974,26 @@ mod tests {
         let w1 = m.worst_s1_score(1, 0.6);
         assert!(w0 < 0.20 && w1 > 0.55, "w0={} w1={}", w0, w1);
         assert_eq!(m.best_counter_s2_ucb(0, 80), 1);
+    }
+
+    #[test]
+    fn cara_utility_roundtrip_and_taper() {
+        for &g in &[0.0_f32, 1.0, 1.5, 2.5, 4.0] {
+            for &v in &[0.0_f32, 0.1, 0.3, 0.5, 0.75, 0.9, 1.0] {
+                let u = cara_utility(v, g);
+                let rt = inv_cara_utility(u, g);
+                assert!((rt - v).abs() < 1e-4, "g={} v={} u={} rt={}", g, v, u, rt);
+            }
+        }
+        // Concavity: risk-averse player strictly prefers certain 0.5 over 50/50 (0.0 vs 1.0)
+        let cert = cara_utility(0.5, 2.0);
+        let gamble = 0.5 * (cara_utility(0.0, 2.0) + cara_utility(1.0, 2.0));
+        assert!(cert > gamble + 0.05, "cert={} gamble={}", cert, gamble);
+
+        // Underdog taper
+        assert_eq!(effective_risk_gamma(2.0, 0.25), 0.0);
+        assert_eq!(effective_risk_gamma(2.0, 0.30), 0.0);
+        assert!((effective_risk_gamma(2.0, 0.40) - 1.0).abs() < 1e-5);
+        assert!((effective_risk_gamma(2.0, 0.60) - 2.0).abs() < 1e-5);
     }
 }
