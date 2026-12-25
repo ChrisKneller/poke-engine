@@ -236,6 +236,7 @@ impl Node {
         minimax_alpha: f32,
         gamma_eff: f32,
         root_pairs: Option<&SharedRootPairMatrix>,
+        s2_priors: &[f32],
     ) -> (usize, usize) {
         let options = self.ensure_options(state);
         let parent_visits = self
@@ -298,10 +299,10 @@ impl Node {
                         .any(|n| matches!(n.move_choice, MoveChoice::Switch(_)))
                     && rng.random::<f32>() < opp_stay_floor
                 {
-                    self.maximize_ucb_for_side_stay_only(&options.s2, parent_visits)
-                        .unwrap_or_else(|| self.maximize_ucb_for_side(&options.s2, parent_visits))
+                    self.maximize_ucb_for_side_stay_only_with_priors(&options.s2, parent_visits, s2_priors)
+                        .unwrap_or_else(|| self.maximize_ucb_for_side_with_priors(&options.s2, parent_visits, s2_priors))
                 } else {
-                    self.maximize_ucb_for_side(&options.s2, parent_visits)
+                    self.maximize_ucb_for_side_with_priors(&options.s2, parent_visits, s2_priors)
                 };
                 return (chosen_s1, chosen_s2);
             }
@@ -315,10 +316,10 @@ impl Node {
                 .any(|n| matches!(n.move_choice, MoveChoice::Switch(_)))
             && rng.random::<f32>() < opp_stay_floor
         {
-            self.maximize_ucb_for_side_stay_only(&options.s2, parent_visits)
-                .unwrap_or_else(|| self.maximize_ucb_for_side(&options.s2, parent_visits))
+            self.maximize_ucb_for_side_stay_only_with_priors(&options.s2, parent_visits, s2_priors)
+                .unwrap_or_else(|| self.maximize_ucb_for_side_with_priors(&options.s2, parent_visits, s2_priors))
         } else {
-            self.maximize_ucb_for_side(&options.s2, parent_visits)
+            self.maximize_ucb_for_side_with_priors(&options.s2, parent_visits, s2_priors)
         };
         (s1_index, s2_index)
     }
@@ -333,6 +334,7 @@ impl Node {
         minimax_alpha: f32,
         gamma_eff: f32,
         root_pairs: Option<&SharedRootPairMatrix>,
+        s2_priors: &[f32],
     ) -> (*const Node, usize, usize) {
         // raw pointers walk both the root (a standalone Arc<Node>) and children
         // (Nodes living inside a branch's Arc<[Node]>) uniformly. every node is
@@ -349,9 +351,10 @@ impl Node {
                     minimax_alpha,
                     gamma_eff,
                     root_pairs,
+                    s2_priors,
                 )
             } else {
-                node.select_move_pair(state, rng, 0.0, 0.0, gamma_eff, None)
+                node.select_move_pair(state, rng, 0.0, 0.0, gamma_eff, None, &[])
             };
             let options = node.options.get().expect("options set during selection");
 
@@ -388,10 +391,21 @@ impl Node {
     }
 
     fn maximize_ucb_for_side(&self, side_options: &[MoveNode], parent_visits: u32) -> usize {
+        self.maximize_ucb_for_side_with_priors(side_options, parent_visits, &[])
+    }
+
+    fn maximize_ucb_for_side_with_priors(
+        &self,
+        side_options: &[MoveNode],
+        parent_visits: u32,
+        priors: &[f32],
+    ) -> usize {
         let mut choice = 0;
         let mut best_ucb1 = f32::MIN;
         for (index, node) in side_options.iter().enumerate() {
-            let this_ucb1 = node.ucb1(parent_visits);
+            let p = if self.root { priors.get(index).copied().unwrap_or(0.0) } else { 0.0 };
+            let v = node.visits.load(Ordering::Acquire);
+            let this_ucb1 = node.ucb1(parent_visits) + crate::mcts::opp_prior_bonus(p, v);
             if this_ucb1 > best_ucb1 {
                 best_ucb1 = this_ucb1;
                 choice = index;
@@ -405,13 +419,24 @@ impl Node {
         side_options: &[MoveNode],
         parent_visits: u32,
     ) -> Option<usize> {
+        self.maximize_ucb_for_side_stay_only_with_priors(side_options, parent_visits, &[])
+    }
+
+    fn maximize_ucb_for_side_stay_only_with_priors(
+        &self,
+        side_options: &[MoveNode],
+        parent_visits: u32,
+        priors: &[f32],
+    ) -> Option<usize> {
         let mut choice: Option<usize> = None;
         let mut best_ucb1 = f32::MIN;
         for (index, node) in side_options.iter().enumerate() {
             if !crate::mcts::is_stay_in_move(&node.move_choice) {
                 continue;
             }
-            let this_ucb1 = node.ucb1(parent_visits);
+            let p = if self.root { priors.get(index).copied().unwrap_or(0.0) } else { 0.0 };
+            let v = node.visits.load(Ordering::Acquire);
+            let this_ucb1 = node.ucb1(parent_visits) + crate::mcts::opp_prior_bonus(p, v);
             if choice.is_none() || this_ucb1 > best_ucb1 {
                 best_ucb1 = this_ucb1;
                 choice = Some(index);
@@ -533,6 +558,7 @@ fn mcts_iteration<R: Rng + ?Sized>(
     minimax_alpha: f32,
     gamma_eff: f32,
     root_pairs: Option<&SharedRootPairMatrix>,
+    s2_priors: &[f32],
 ) {
     path.clear();
 
@@ -546,6 +572,7 @@ fn mcts_iteration<R: Rng + ?Sized>(
         minimax_alpha,
         gamma_eff,
         root_pairs,
+        s2_priors,
     );
     let leaf = unsafe { &*leaf };
 
@@ -603,6 +630,7 @@ fn run_mcts_loop(
     minimax_alpha: f32,
     gamma_eff: f32,
     root_pairs: Option<Arc<SharedRootPairMatrix>>,
+    s2_priors: &[f32],
 ) {
     let mut rng = rng();
     let mut path = Vec::with_capacity(16);
@@ -621,6 +649,7 @@ fn run_mcts_loop(
                 minimax_alpha,
                 gamma_eff,
                 rp_ref,
+                s2_priors,
             );
             current_iterations = started_iterations.fetch_add(1, Ordering::AcqRel);
         }
@@ -692,8 +721,37 @@ pub fn perform_mcts_shared_tree_with_options(
     opp_stay_floor: f32,
     minimax_alpha: f32,
 ) -> MctsResult {
+    perform_mcts_shared_tree_with_priors(
+        state,
+        side_one_options,
+        side_two_options,
+        max_time,
+        max_iterations,
+        worker_count,
+        opp_stay_floor,
+        minimax_alpha,
+        &[],
+    )
+}
+
+pub fn perform_mcts_shared_tree_with_priors(
+    state: &mut State,
+    side_one_options: Vec<MoveChoice>,
+    side_two_options: Vec<MoveChoice>,
+    max_time: Duration,
+    max_iterations: u32,
+    worker_count: usize,
+    opp_stay_floor: f32,
+    minimax_alpha: f32,
+    opp_move_priors: &[(String, f32)],
+) -> MctsResult {
     let opp_stay_floor = crate::mcts::sanitize_opp_stay_floor(opp_stay_floor);
     let minimax_alpha = crate::mcts::sanitize_root_minimax_alpha(minimax_alpha);
+    let s2_priors = Arc::new(crate::mcts::align_opp_move_priors(
+        state,
+        &side_two_options,
+        opp_move_priors,
+    ));
     let s1_len = side_one_options.len();
     let s2_len = side_two_options.len();
     let root_pairs = if minimax_alpha > 0.0 && s1_len > 1 && s2_len > 1 {
@@ -717,6 +775,7 @@ pub fn perform_mcts_shared_tree_with_options(
             let started_iterations = started_iterations.clone();
             let children = children.clone();
             let root_pairs = root_pairs.clone();
+            let s2_priors = s2_priors.clone();
             let mut worker_state = state.clone();
             let search_limit = if max_iterations > 0 {
                 SearchLimit::Iterations(max_iterations)
@@ -736,6 +795,7 @@ pub fn perform_mcts_shared_tree_with_options(
                     minimax_alpha,
                     gamma_eff,
                     root_pairs,
+                    &s2_priors,
                 );
             });
         }

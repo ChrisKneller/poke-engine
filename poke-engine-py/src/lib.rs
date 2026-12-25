@@ -11,8 +11,8 @@ use poke_engine::engine::generate_instructions::{
 use poke_engine::engine::items::Items;
 use poke_engine::engine::state::{MoveChoice, PokemonVolatileStatus, Terrain, Weather};
 use poke_engine::instruction::{Instruction, StateInstructions};
-use poke_engine::mcts::{perform_mcts_with_stay_floor, MctsResult, MctsSideResult};
-use poke_engine::mcts_threaded::perform_mcts_shared_tree_with_stay_floor;
+use poke_engine::mcts::{perform_mcts_with_priors, root_minimax_alpha, MctsResult, MctsSideResult};
+use poke_engine::mcts_threaded::perform_mcts_shared_tree_with_priors;
 use poke_engine::pokemon::PokemonName;
 use poke_engine::search::iterative_deepen_expectiminimax;
 use poke_engine::state::{
@@ -966,7 +966,7 @@ impl PyIterativeDeepeningResult {
 }
 
 #[pyfunction]
-#[pyo3(signature = (py_state, duration_ms, iterations=0, threads=1, opp_stay_floor=0.0))]
+#[pyo3(signature = (py_state, duration_ms, iterations=0, threads=1, opp_stay_floor=0.0, opp_move_priors=None))]
 fn mcts(
     py: Python<'_>,
     py_state: PyState,
@@ -974,6 +974,7 @@ fn mcts(
     mut iterations: u32,
     threads: usize,
     opp_stay_floor: f32,
+    opp_move_priors: Option<Vec<(String, f32)>>,
 ) -> PyResult<PyMctsResult> {
     let mut state: State = py_state.into();
     let duration = Duration::from_millis(duration_ms);
@@ -982,13 +983,15 @@ fn mcts(
     } else {
         opp_stay_floor.clamp(0.0, 0.95)
     };
+    let priors = opp_move_priors.unwrap_or_default();
+    let alpha = root_minimax_alpha();
     let mcts_result = py.detach(|| {
         let (s1_options, s2_options) = state.root_get_all_options();
         if s1_options.len() <= 1 {
             iterations = 100; // if there's only one option, force a quick exit
         }
         if threads > 1 {
-            perform_mcts_shared_tree_with_stay_floor(
+            perform_mcts_shared_tree_with_priors(
                 &mut state,
                 s1_options,
                 s2_options,
@@ -996,15 +999,19 @@ fn mcts(
                 iterations,
                 threads,
                 stay_floor,
+                alpha,
+                &priors,
             )
         } else {
-            perform_mcts_with_stay_floor(
+            perform_mcts_with_priors(
                 &mut state,
                 s1_options,
                 s2_options,
                 duration,
                 iterations,
                 stay_floor,
+                alpha,
+                &priors,
             )
         }
     });
