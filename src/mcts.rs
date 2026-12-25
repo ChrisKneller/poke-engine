@@ -109,7 +109,7 @@ pub(crate) const ROOT_PAIR_WARMUP_VISITS: u32 = 12;
 pub(crate) const ROOT_PAIR_PRIOR_N: f32 = 8.0;
 pub(crate) const ROOT_S2_COUNTER_PROB: f32 = 0.20;
 
-pub(crate) fn root_minimax_alpha() -> f32 {
+pub fn root_minimax_alpha() -> f32 {
     static A: OnceLock<f32> = OnceLock::new();
     *A.get_or_init(|| {
         std::env::var("POKE_ENGINE_ROOT_MINIMAX_ALPHA")
