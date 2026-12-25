@@ -752,6 +752,7 @@ pub fn perform_mcts_shared_tree_with_priors(
         &side_two_options,
         opp_move_priors,
     ));
+    let side_one_options = crate::mcts::filter_root_noop_moves(state, side_one_options);
     let s1_len = side_one_options.len();
     let s2_len = side_two_options.len();
     let root_pairs = if minimax_alpha > 0.0 && s1_len > 1 && s2_len > 1 {

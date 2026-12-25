@@ -1,8 +1,11 @@
+use crate::choices::Choices;
 use crate::engine::evaluate::evaluate;
-use crate::engine::generate_instructions::generate_instructions_from_move_pair;
+use crate::engine::generate_instructions::{
+    generate_instructions_from_move_pair, get_effective_speed,
+};
 use crate::engine::state::MoveChoice;
 use crate::instruction::StateInstructions;
-use crate::state::State;
+use crate::state::{PokemonStatus, PokemonType, SideReference, State};
 use rand::prelude::*;
 use rand::rng;
 use std::collections::HashMap;
@@ -764,6 +767,116 @@ pub fn perform_mcts_with_options(
     )
 }
 
+pub(crate) fn filter_root_noop_moves(
+    state: &State,
+    options: Vec<MoveChoice>,
+) -> Vec<MoveChoice> {
+    if options.len() <= 1 {
+        return options;
+    }
+    let s1 = &state.side_one;
+    let active = s1.get_active_immutable();
+    let slots = [
+        &active.moves.m0,
+        &active.moves.m1,
+        &active.moves.m2,
+        &active.moves.m3,
+    ];
+    let is_direct_heal = |id: Choices| {
+        matches!(
+            id,
+            Choices::RECOVER
+                | Choices::ROOST
+                | Choices::SLACKOFF
+                | Choices::SOFTBOILED
+                | Choices::MILKDRINK
+                | Choices::HEALORDER
+                | Choices::SYNTHESIS
+                | Choices::MOONLIGHT
+                | Choices::MORNINGSUN
+                | Choices::SHOREUP
+        )
+    };
+    let mut total_pp: i32 = 0;
+    for m in slots {
+        if m.id == Choices::NONE {
+            continue;
+        }
+        // PP-stall guard: keep all options available when heal/Rest or total PP runs low.
+        if (is_direct_heal(m.id) || m.id == Choices::REST) && m.pp <= 3 {
+            return options;
+        }
+        total_pp += m.pp.max(0) as i32;
+    }
+    if total_pp <= 10 {
+        return options;
+    }
+
+    let s1_spe = get_effective_speed(state, &SideReference::SideOne);
+    let s2_spe = get_effective_speed(state, &SideReference::SideTwo);
+    let s1_faster = if state.trick_room.active {
+        s1_spe < s2_spe
+    } else {
+        s1_spe > s2_spe
+    };
+    let is_ghost =
+        active.types.0 == PokemonType::GHOST || active.types.1 == PokemonType::GHOST;
+
+    let is_noop = |mc: &MoveChoice| {
+        let idx = match mc {
+            MoveChoice::Move(i) | MoveChoice::MoveTera(i) | MoveChoice::MoveMega(i) => i,
+            _ => return false,
+        };
+        let id = active.moves[idx].id;
+        if id == Choices::SLEEPTALK && active.status != PokemonStatus::SLEEP {
+            return true;
+        }
+        let capped_boost = match id {
+            Choices::CURSE => !is_ghost && s1.attack_boost >= 6 && s1.defense_boost >= 6,
+            Choices::SWORDSDANCE => s1.attack_boost >= 6,
+            Choices::BULKUP => s1.attack_boost >= 6 && s1.defense_boost >= 6,
+            Choices::IRONDEFENSE
+            | Choices::ACIDARMOR
+            | Choices::BARRIER
+            | Choices::COTTONGUARD => s1.defense_boost >= 6,
+            Choices::AMNESIA => s1.special_defense_boost >= 6,
+            Choices::CALMMIND => s1.special_attack_boost >= 6 && s1.special_defense_boost >= 6,
+            Choices::NASTYPLOT | Choices::TAILGLOW => s1.special_attack_boost >= 6,
+            Choices::DRAGONDANCE => s1.attack_boost >= 6 && s1.speed_boost >= 6,
+            Choices::QUIVERDANCE => {
+                s1.special_attack_boost >= 6
+                    && s1.special_defense_boost >= 6
+                    && s1.speed_boost >= 6
+            }
+            Choices::AGILITY | Choices::ROCKPOLISH | Choices::AUTOTOMIZE => s1.speed_boost >= 6,
+            Choices::COSMICPOWER => s1.defense_boost >= 6 && s1.special_defense_boost >= 6,
+            _ => false,
+        };
+        if capped_boost {
+            return true;
+        }
+        is_direct_heal(id) && active.hp >= active.maxhp && s1_faster
+    };
+
+    let kept: Vec<MoveChoice> = options.iter().copied().filter(|mc| !is_noop(mc)).collect();
+    if kept.len() == options.len() {
+        return options;
+    }
+    // Never force a switch or leave only low-PP stay moves.
+    let has_healthy_stay = kept.iter().any(|mc| match mc {
+        MoveChoice::Move(i) | MoveChoice::MoveTera(i) | MoveChoice::MoveMega(i) => {
+            active.moves[i].pp > 4
+        }
+        MoveChoice::Struggle => true,
+        _ => false,
+    });
+    if has_healthy_stay {
+        kept
+    } else {
+        options
+    }
+}
+
 pub fn perform_mcts_with_priors(
     state: &mut State,
     side_one_options: Vec<MoveChoice>,
@@ -774,6 +887,7 @@ pub fn perform_mcts_with_priors(
     minimax_alpha: f32,
     opp_move_priors: &[(String, f32)],
 ) -> MctsResult {
+    let side_one_options = filter_root_noop_moves(state, side_one_options);
     let opp_stay_floor = sanitize_opp_stay_floor(opp_stay_floor);
     let minimax_alpha = sanitize_root_minimax_alpha(minimax_alpha);
     let s2_priors = align_opp_move_priors(state, &side_two_options, opp_move_priors);
@@ -1149,5 +1263,100 @@ mod tests {
             v_celeb,
             v_splash
         );
+    }
+
+    #[test]
+    fn filter_root_noop_moves_prunes_noops_and_respects_guards() {
+        use crate::choices::{Choices, MOVES};
+        use crate::state::{Move, PokemonIndex, PokemonMoveIndex, PokemonStatus, PokemonType};
+
+        let mv = |id: Choices, pp: i8| Move {
+            id,
+            pp,
+            disabled: false,
+            choice: MOVES.get(&id).unwrap().clone(),
+        };
+        let base_state = || {
+            let mut st = State::default();
+            for idx in [
+                PokemonIndex::P1,
+                PokemonIndex::P2,
+                PokemonIndex::P3,
+                PokemonIndex::P4,
+                PokemonIndex::P5,
+            ] {
+                st.side_one.pokemon[idx].hp = 0;
+                st.side_two.pokemon[idx].hp = 0;
+            }
+            let p1 = &mut st.side_one.pokemon[PokemonIndex::P0];
+            p1.hp = 300;
+            p1.maxhp = 300;
+            p1.speed = 200;
+            p1.types = (PokemonType::WATER, PokemonType::TYPELESS);
+            p1.moves.m0 = mv(Choices::WATERFALL, 16);
+            p1.moves.m1 = mv(Choices::SLEEPTALK, 16);
+            p1.moves.m2 = mv(Choices::CURSE, 16);
+            p1.moves.m3 = mv(Choices::RECOVER, 8);
+            st.side_one.attack_boost = 6;
+            st.side_one.defense_boost = 6;
+            st.side_two.pokemon[PokemonIndex::P0].hp = 300;
+            st.side_two.pokemon[PokemonIndex::P0].maxhp = 300;
+            st.side_two.pokemon[PokemonIndex::P0].speed = 100;
+            st
+        };
+        let all_opts = vec![
+            MoveChoice::Move(PokemonMoveIndex::M0),
+            MoveChoice::Move(PokemonMoveIndex::M1),
+            MoveChoice::Move(PokemonMoveIndex::M2),
+            MoveChoice::Move(PokemonMoveIndex::M3),
+        ];
+
+        // 1. All 3 no-ops pruned when healthy stay move exists.
+        let st = base_state();
+        let kept = filter_root_noop_moves(&st, all_opts.clone());
+        assert_eq!(kept, vec![MoveChoice::Move(PokemonMoveIndex::M0)]);
+
+        // 2. Sleep Talk kept while asleep.
+        let mut st_slp = base_state();
+        st_slp.side_one.pokemon[PokemonIndex::P0].status = PokemonStatus::SLEEP;
+        let kept = filter_root_noop_moves(&st_slp, all_opts.clone());
+        assert!(kept.contains(&MoveChoice::Move(PokemonMoveIndex::M1)));
+
+        // 3. Recover kept when slower or below max HP.
+        let mut st_slow = base_state();
+        st_slow.side_two.pokemon[PokemonIndex::P0].speed = 300;
+        assert!(filter_root_noop_moves(&st_slow, all_opts.clone())
+            .contains(&MoveChoice::Move(PokemonMoveIndex::M3)));
+        let mut st_hurt = base_state();
+        st_hurt.side_one.pokemon[PokemonIndex::P0].hp = 299;
+        assert!(filter_root_noop_moves(&st_hurt, all_opts.clone())
+            .contains(&MoveChoice::Move(PokemonMoveIndex::M3)));
+
+        // 4. Curse kept when Ghost-type or below +6.
+        let mut st_ghost = base_state();
+        st_ghost.side_one.pokemon[PokemonIndex::P0].types =
+            (PokemonType::GHOST, PokemonType::TYPELESS);
+        assert!(filter_root_noop_moves(&st_ghost, all_opts.clone())
+            .contains(&MoveChoice::Move(PokemonMoveIndex::M2)));
+        let mut st_low_boost = base_state();
+        st_low_boost.side_one.attack_boost = 5;
+        assert!(filter_root_noop_moves(&st_low_boost, all_opts.clone())
+            .contains(&MoveChoice::Move(PokemonMoveIndex::M2)));
+
+        // 5. PP-stall guard: keep all options when heal PP <= 3 or stay move PP <= 4.
+        let mut st_low_heal = base_state();
+        st_low_heal.side_one.pokemon[PokemonIndex::P0].moves.m3.pp = 3;
+        assert_eq!(filter_root_noop_moves(&st_low_heal, all_opts.clone()).len(), 4);
+        let mut st_low_stay = base_state();
+        st_low_stay.side_one.pokemon[PokemonIndex::P0].moves.m0.pp = 4;
+        assert_eq!(filter_root_noop_moves(&st_low_stay, all_opts.clone()).len(), 4);
+
+        // 6. No-forced-switch guard: keep all options if only Switch would remain.
+        let st_sw = base_state();
+        let sw_opts = vec![
+            MoveChoice::Move(PokemonMoveIndex::M1),
+            MoveChoice::Switch(PokemonIndex::P1),
+        ];
+        assert_eq!(filter_root_noop_moves(&st_sw, sw_opts.clone()), sw_opts);
     }
 }

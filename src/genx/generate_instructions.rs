@@ -2804,7 +2804,7 @@ fn combine_duplicate_instructions(list_of_instructions: &mut Vec<StateInstructio
     }
 }
 
-fn get_effective_speed(state: &State, side_reference: &SideReference) -> i16 {
+pub(crate) fn get_effective_speed(state: &State, side_reference: &SideReference) -> i16 {
     let (side, other_side) = state.get_both_sides_immutable(side_reference);
     let active_pkmn = side.get_active_immutable();
     let other_active = other_side.get_active_immutable();
