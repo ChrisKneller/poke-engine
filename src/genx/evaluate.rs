@@ -190,6 +190,18 @@ pub(crate) fn full_hp_shield_eval() -> f32 {
     })
 }
 
+pub(crate) fn sole_immunity_eval() -> f32 {
+    static W: OnceLock<f32> = OnceLock::new();
+    *W.get_or_init(|| {
+        std::env::var("POKE_ENGINE_SOLE_IMMUNITY_EVAL")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 40.0))
+            .unwrap_or(15.0)
+    })
+}
+
 pub(crate) fn slow_speed_scale() -> f32 {
     static W: OnceLock<f32> = OnceLock::new();
     *W.get_or_init(|| {
@@ -1413,6 +1425,57 @@ pub fn evaluate_regen_cushion_with_scale(side: &Side, opp_side: &Side, cushion: 
     cushion * POKEMON_HP * (regen_heal / active.maxhp as f32)
 }
 
+pub fn evaluate_sole_immunity_bonus(side: &Side, opp_side: &Side, bonus: f32) -> f32 {
+    if bonus <= 0.0 {
+        return 0.0;
+    }
+    let opp_has_threat = |t: PokemonType| -> bool {
+        opp_side.pokemon.into_iter().any(|o| {
+            o.hp > 0
+                && o.has_type(&t)
+                && !matches!(
+                    o.ability,
+                    Abilities::MOLDBREAKER | Abilities::TERAVOLT | Abilities::TURBOBLAZE
+                )
+                && (o.special_attack >= 260 || o.attack >= 260)
+        })
+    };
+    let our_has_absorb = |pred: fn(Abilities) -> bool| -> bool {
+        side.pokemon
+            .into_iter()
+            .any(|p| p.hp > 0 && pred(p.ability))
+    };
+
+    let mut total = 0.0;
+    if our_has_absorb(|a| {
+        matches!(
+            a,
+            Abilities::WATERABSORB | Abilities::STORMDRAIN | Abilities::DRYSKIN
+        )
+    }) && opp_has_threat(PokemonType::WATER)
+    {
+        total += bonus;
+    }
+    if our_has_absorb(|a| matches!(a, Abilities::FLASHFIRE | Abilities::WELLBAKEDBODY))
+        && opp_has_threat(PokemonType::FIRE)
+    {
+        total += bonus;
+    }
+    if our_has_absorb(|a| a == Abilities::EARTHEATER) && opp_has_threat(PokemonType::GROUND) {
+        total += bonus;
+    }
+    if our_has_absorb(|a| {
+        matches!(
+            a,
+            Abilities::VOLTABSORB | Abilities::LIGHTNINGROD | Abilities::MOTORDRIVE
+        )
+    }) && opp_has_threat(PokemonType::ELECTRIC)
+    {
+        total += bonus;
+    }
+    total
+}
+
 fn evaluate_side(side: &Side, opp_side: &Side) -> f32 {
     let mut score = 0.0;
     let has_switch = side.visible_alive_pkmn() > 1;
@@ -1490,6 +1553,7 @@ fn evaluate_side(side: &Side, opp_side: &Side) -> f32 {
     if let Some(pen) = used_tera_pen {
         score += pen;
     }
+    score += evaluate_sole_immunity_bonus(side, opp_side, sole_immunity_eval());
 
     if side.side_conditions.reflect > 0 {
         score += REFLECT;
@@ -2823,5 +2887,42 @@ mod bucket_b_lever_tests {
             vs_bp,
             vs_none
         );
+    }
+
+    #[test]
+    fn sole_immunity_bonus_protects_water_absorb_vs_alive_kyogre() {
+        let mut side = Side::default();
+        let mut opp = Side::default();
+        for i in 1..6 {
+            side.pokemon.pkmn[i].hp = 0;
+            opp.pokemon.pkmn[i].hp = 0;
+        }
+        // Even low-HP & frozen Water Absorb mon keeps full +15.0 bonus vs alive Water threat.
+        side.get_active().ability = Abilities::WATERABSORB;
+        side.get_active().hp = 50;
+        side.get_active().maxhp = 464;
+        side.get_active().status = PokemonStatus::FREEZE;
+        opp.get_active().types = (PokemonType::WATER, PokemonType::TYPELESS);
+        opp.get_active().special_attack = 399;
+
+        assert_eq!(evaluate_sole_immunity_bonus(&side, &opp, 15.0), 15.0);
+
+        // Drops to 0 when Water threat is passive or Mold Breaker.
+        opp.get_active().special_attack = 120;
+        opp.get_active().attack = 150;
+        assert_eq!(evaluate_sole_immunity_bonus(&side, &opp, 15.0), 0.0);
+
+        opp.get_active().special_attack = 399;
+        opp.get_active().ability = Abilities::MOLDBREAKER;
+        assert_eq!(evaluate_sole_immunity_bonus(&side, &opp, 15.0), 0.0);
+
+        // Drops to 0 when Water threat faints or Water Absorb mon faints.
+        opp.get_active().ability = Abilities::NONE;
+        opp.get_active().hp = 0;
+        assert_eq!(evaluate_sole_immunity_bonus(&side, &opp, 15.0), 0.0);
+
+        opp.get_active().hp = 300;
+        side.get_active().hp = 0;
+        assert_eq!(evaluate_sole_immunity_bonus(&side, &opp, 15.0), 0.0);
     }
 }
