@@ -457,6 +457,31 @@ pub(crate) fn rest_sleep_scale() -> f32 {
     })
 }
 
+pub(crate) fn paralyze_recovery_surcharge() -> f32 {
+    static W: OnceLock<f32> = OnceLock::new();
+    *W.get_or_init(|| {
+        std::env::var("POKE_ENGINE_PARALYZE_RECOVERY_SURCHARGE")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(-40.0, 0.0))
+            .unwrap_or(0.0)
+    })
+}
+
+pub fn evaluate_paralyzed_with_surcharge(
+    pokemon: &Pokemon,
+    slow_scale: f32,
+    rec_surcharge: f32,
+) -> f32 {
+    let base = POKEMON_PARALYZED * (0.5 + 0.5 * speed_relevance_with_scale(pokemon, slow_scale));
+    if rec_surcharge < 0.0 && has_recovery_move(pokemon) {
+        base + rec_surcharge
+    } else {
+        base
+    }
+}
+
 fn evaluate_sleep(pokemon: &Pokemon) -> f32 {
     evaluate_sleep_with_params(pokemon, sleep_talk_discount(), rest_sleep_scale())
 }
@@ -691,9 +716,11 @@ fn evaluate_pokemon(pokemon: &Pokemon, has_switch: bool) -> f32 {
         PokemonStatus::BURN => evaluate_burned(pokemon),
         PokemonStatus::FREEZE => POKEMON_FROZEN,
         PokemonStatus::SLEEP => evaluate_sleep(pokemon),
-        PokemonStatus::PARALYZE => {
-            POKEMON_PARALYZED * (0.5 + 0.5 * speed_relevance_with_scale(pokemon, slow_speed_scale()))
-        }
+        PokemonStatus::PARALYZE => evaluate_paralyzed_with_surcharge(
+            pokemon,
+            slow_speed_scale(),
+            paralyze_recovery_surcharge(),
+        ),
         PokemonStatus::TOXIC => evaluate_poison(pokemon, POKEMON_TOXIC),
         PokemonStatus::POISON => evaluate_poison(pokemon, POKEMON_POISONED),
         PokemonStatus::NONE => 0.0,
@@ -2970,5 +2997,26 @@ mod bucket_b_lever_tests {
         assert!((scale_tera_penalty_by_alive(-30.0, 1, 1, 0.6) - -12.0).abs() < 1e-4);
 
         assert_eq!(scale_tera_penalty_by_alive(-120.0, 6, 6, 0.6), -150.0);
+    }
+
+    #[test]
+    fn paralyze_recovery_surcharge_targets_recovery_pivots_only() {
+        let mut p = Pokemon::default();
+        p.speed = 216;
+        p.status = PokemonStatus::PARALYZE;
+
+        let base = evaluate_paralyzed_with_surcharge(&p, 0.5, 0.0);
+        // Without a recovery move, surcharge has no effect.
+        assert_eq!(evaluate_paralyzed_with_surcharge(&p, 0.5, -15.0), base);
+
+        // With an active recovery move (PP > 0), surcharge applies.
+        p.moves.m0.id = Choices::RECOVER;
+        p.moves.m0.pp = 8;
+        assert_eq!(evaluate_paralyzed_with_surcharge(&p, 0.5, 0.0), base);
+        assert!((evaluate_paralyzed_with_surcharge(&p, 0.5, -15.0) - (base - 15.0)).abs() < 1e-4);
+
+        // With 0 PP left on recovery, surcharge does not apply.
+        p.moves.m0.pp = 0;
+        assert_eq!(evaluate_paralyzed_with_surcharge(&p, 0.5, -15.0), base);
     }
 }
