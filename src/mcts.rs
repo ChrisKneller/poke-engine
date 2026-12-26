@@ -1,8 +1,11 @@
-use crate::choices::Choices;
+use crate::choices::{Choices, MoveCategory, MoveTarget};
+use crate::engine::abilities::Abilities;
+use crate::engine::damage_calc::type_effectiveness_modifier;
 use crate::engine::evaluate::evaluate;
 use crate::engine::generate_instructions::{
     generate_instructions_from_move_pair, get_effective_speed,
 };
+use crate::engine::items::Items;
 use crate::engine::state::MoveChoice;
 use crate::instruction::StateInstructions;
 use crate::state::{PokemonStatus, PokemonType, SideReference, State};
@@ -363,6 +366,7 @@ impl Node {
         gamma_eff: f32,
         root_pairs: Option<&RootPairMatrix>,
         s2_priors: &[f32],
+        root_s1_guards: Option<&RootS1Guards>,
     ) -> (*mut Node, usize, usize) {
         if self.s1_options.is_none() {
             let (s1_options, s2_options) = state.get_all_options();
@@ -371,6 +375,40 @@ impl Node {
 
         let s1_opts = self.s1_options.as_ref().unwrap();
         let s2_opts = self.s2_options.as_ref().unwrap();
+        let (s2_sw_share, s2_heal_punish_avg) = if self.root {
+            root_s1_guards
+                .filter(|g| g.active)
+                .map(|g| {
+                    let mut total: u32 = 0;
+                    let mut sw_v: u32 = 0;
+                    let mut punish_sum: f32 = 0.0;
+                    for (j, n) in s2_opts.iter().enumerate() {
+                        total = total.saturating_add(n.visits);
+                        if g.s2_is_switch.get(j).copied().unwrap_or(false) {
+                            sw_v = sw_v.saturating_add(n.visits);
+                        }
+                        punish_sum +=
+                            (n.visits as f32) * g.s2_heal_punish.get(j).copied().unwrap_or(0.0);
+                    }
+                    if total >= 16 {
+                        (sw_v as f32 / total as f32, punish_sum / total as f32)
+                    } else {
+                        (1.0, 0.0)
+                    }
+                })
+                .unwrap_or((1.0, 0.0))
+        } else {
+            (1.0, 0.0)
+        };
+        let s1_guard_pen = |i: usize| -> f32 {
+            if self.root {
+                root_s1_guards
+                    .map(|g| root_s1_guard_penalty(g, i, s2_sw_share, s2_heal_punish_avg))
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            }
+        };
         let (s1_mc_index, s2_mc_index) = if let (true, Some(rp)) = (self.root, root_pairs) {
             let total_pairs = rp.s1_len * rp.s2_len;
             if minimax_alpha > 0.0
@@ -400,6 +438,7 @@ impl Node {
                         let worst = rp.worst_s1_score(i, mean);
                         let blended = (1.0 - alpha_eff) * mean + alpha_eff * worst;
                         blended + c * ((pv as f32).ln().max(0.0) / node.visits as f32).sqrt()
+                            - s1_guard_pen(i)
                     };
                     if val > best_ucb {
                         best_ucb = val;
@@ -421,7 +460,20 @@ impl Node {
                 };
                 (chosen_s1, chosen_s2)
             } else {
-                let s1_i = self.maximize_ucb_for_side(s1_opts);
+                let s1_i = if self.root && root_s1_guards.is_some_and(|g| g.active) {
+                    let mut choice = 0;
+                    let mut best = f32::MIN;
+                    for (i, node) in s1_opts.iter().enumerate() {
+                        let val = node.ucb1(self.times_visited) - s1_guard_pen(i);
+                        if val > best {
+                            best = val;
+                            choice = i;
+                        }
+                    }
+                    choice
+                } else {
+                    self.maximize_ucb_for_side(s1_opts)
+                };
                 let s2_i = if opp_stay_floor > 0.0
                     && s2_opts
                         .iter()
@@ -436,7 +488,20 @@ impl Node {
                 (s1_i, s2_i)
             }
         } else {
-            let s1_i = self.maximize_ucb_for_side(s1_opts);
+            let s1_i = if self.root && root_s1_guards.is_some_and(|g| g.active) {
+                let mut choice = 0;
+                let mut best = f32::MIN;
+                for (i, node) in s1_opts.iter().enumerate() {
+                    let val = node.ucb1(self.times_visited) - s1_guard_pen(i);
+                    if val > best {
+                        best = val;
+                        choice = i;
+                    }
+                }
+                choice
+            } else {
+                self.maximize_ucb_for_side(s1_opts)
+            };
             let s2_i = if self.root
                 && opp_stay_floor > 0.0
                 && s2_opts
@@ -457,7 +522,7 @@ impl Node {
                 let child_vec_ptr = child_vector as *mut Box<[Node]>;
                 let chosen_child = self.sample_node(child_vec_ptr, rng);
                 state.apply_instructions(&(*chosen_child).instructions.instruction_list);
-                (*chosen_child).selection(state, children, rng, 0.0, 0.0, gamma_eff, None, &[])
+                (*chosen_child).selection(state, children, rng, 0.0, 0.0, gamma_eff, None, &[], None)
             }
             None => (self as *mut Node, s1_mc_index, s2_mc_index),
         }
@@ -640,6 +705,7 @@ fn mcts_iteration(
     gamma_eff: f32,
     root_pairs: &mut Option<RootPairMatrix>,
     s2_priors: &[f32],
+    root_s1_guards: Option<&RootS1Guards>,
 ) {
     let (mut new_node, s1_move, s2_move) = unsafe {
         root_node.selection(
@@ -651,6 +717,7 @@ fn mcts_iteration(
             gamma_eff,
             root_pairs.as_ref(),
             s2_priors,
+            root_s1_guards,
         )
     };
     new_node = unsafe { (*new_node).expand(state, s1_move, s2_move, children, rng) };
@@ -674,6 +741,7 @@ fn run_mcts_loop(
     gamma_eff: f32,
     root_pairs: &mut Option<RootPairMatrix>,
     s2_priors: &[f32],
+    root_s1_guards: Option<&RootS1Guards>,
 ) {
     let mut rng = rng();
     let start_time = Instant::now();
@@ -690,6 +758,7 @@ fn run_mcts_loop(
                 gamma_eff,
                 root_pairs,
                 s2_priors,
+                root_s1_guards,
             );
         }
         if root_node.times_visited >= 10_000_000 {
@@ -767,58 +836,388 @@ pub fn perform_mcts_with_options(
     )
 }
 
-pub(crate) fn filter_root_noop_moves(
-    state: &State,
-    options: Vec<MoveChoice>,
-) -> Vec<MoveChoice> {
-    if options.len() <= 1 {
-        return options;
-    }
-    let s1 = &state.side_one;
-    let active = s1.get_active_immutable();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RootS1GuardKind {
+    None,
+    ImmuneSoft,
+    ImmuneBackfire,
+    SlowerFullHpHeal,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RootS1Guards {
+    pub active: bool,
+    pub s1_kinds: Vec<RootS1GuardKind>,
+    pub s2_is_switch: Vec<bool>,
+    pub s2_heal_punish: Vec<f32>,
+}
+
+fn is_direct_heal(id: Choices) -> bool {
+    matches!(
+        id,
+        Choices::RECOVER
+            | Choices::ROOST
+            | Choices::SLACKOFF
+            | Choices::SOFTBOILED
+            | Choices::MILKDRINK
+            | Choices::HEALORDER
+            | Choices::SYNTHESIS
+            | Choices::MOONLIGHT
+            | Choices::MORNINGSUN
+            | Choices::SHOREUP
+    )
+}
+
+fn is_pp_stall_state(state: &State) -> bool {
+    let active = state.side_one.get_active_immutable();
     let slots = [
         &active.moves.m0,
         &active.moves.m1,
         &active.moves.m2,
         &active.moves.m3,
     ];
-    let is_direct_heal = |id: Choices| {
-        matches!(
-            id,
-            Choices::RECOVER
-                | Choices::ROOST
-                | Choices::SLACKOFF
-                | Choices::SOFTBOILED
-                | Choices::MILKDRINK
-                | Choices::HEALORDER
-                | Choices::SYNTHESIS
-                | Choices::MOONLIGHT
-                | Choices::MORNINGSUN
-                | Choices::SHOREUP
-        )
-    };
     let mut total_pp: i32 = 0;
     for m in slots {
         if m.id == Choices::NONE {
             continue;
         }
-        // PP-stall guard: keep all options available when heal/Rest or total PP runs low.
         if (is_direct_heal(m.id) || m.id == Choices::REST) && m.pp <= 3 {
-            return options;
+            return true;
         }
         total_pp += m.pp.max(0) as i32;
     }
-    if total_pp <= 10 {
-        return options;
-    }
+    total_pp <= 10
+}
 
+fn s1_outspeeds_s2(state: &State) -> bool {
     let s1_spe = get_effective_speed(state, &SideReference::SideOne);
     let s2_spe = get_effective_speed(state, &SideReference::SideTwo);
-    let s1_faster = if state.trick_room.active {
+    if state.trick_room.active {
         s1_spe < s2_spe
     } else {
         s1_spe > s2_spe
+    }
+}
+
+fn classify_s1_root_guard(state: &State, mc: &MoveChoice, s1_faster: bool) -> RootS1GuardKind {
+    let idx = match mc {
+        MoveChoice::Move(i) | MoveChoice::MoveTera(i) | MoveChoice::MoveMega(i) => i,
+        _ => return RootS1GuardKind::None,
     };
+    let att = state.side_one.get_active_immutable();
+    let def = state.side_two.get_active_immutable();
+    let gas =
+        att.ability == Abilities::NEUTRALIZINGGAS || def.ability == Abilities::NEUTRALIZINGGAS;
+    let mold = !gas
+        && matches!(
+            att.ability,
+            Abilities::MOLDBREAKER | Abilities::TERAVOLT | Abilities::TURBOBLAZE
+        );
+    let def_ab = if gas || mold {
+        Abilities::NONE
+    } else {
+        def.ability
+    };
+    let def_has = |t: PokemonType| def.types.0 == t || def.types.1 == t;
+    let mv = &att.moves[idx];
+    let id = mv.id;
+    let ch = &mv.choice;
+
+    if ch.category != MoveCategory::Status {
+        let backfire = (ch.move_type == PokemonType::FIRE
+            && matches!(def_ab, Abilities::WELLBAKEDBODY | Abilities::FLASHFIRE))
+            || (ch.move_type == PokemonType::WATER
+                && matches!(
+                    def_ab,
+                    Abilities::WATERABSORB | Abilities::STORMDRAIN | Abilities::DRYSKIN
+                ))
+            || (ch.move_type == PokemonType::ELECTRIC
+                && matches!(
+                    def_ab,
+                    Abilities::VOLTABSORB | Abilities::LIGHTNINGROD | Abilities::MOTORDRIVE
+                ))
+            || (ch.move_type == PokemonType::GROUND && def_ab == Abilities::EARTHEATER)
+            || (ch.move_type == PokemonType::GRASS && def_ab == Abilities::SAPSIPPER);
+        if backfire {
+            return RootS1GuardKind::ImmuneBackfire;
+        }
+        if id != Choices::THOUSANDARROWS && type_effectiveness_modifier(&ch.move_type, def) == 0.0 {
+            return RootS1GuardKind::ImmuneSoft;
+        }
+        if ch.move_type == PokemonType::GROUND
+            && id != Choices::THOUSANDARROWS
+            && (def_ab == Abilities::LEVITATE || def.item == Items::AIRBALLOON)
+        {
+            return RootS1GuardKind::ImmuneSoft;
+        }
+        return RootS1GuardKind::None;
+    }
+
+    if def_ab == Abilities::MAGICBOUNCE
+        && matches!(
+            id,
+            Choices::TOXIC
+                | Choices::POISONPOWDER
+                | Choices::POISONGAS
+                | Choices::WILLOWISP
+                | Choices::THUNDERWAVE
+                | Choices::GLARE
+                | Choices::YAWN
+                | Choices::SPORE
+                | Choices::SLEEPPOWDER
+                | Choices::HYPNOSIS
+                | Choices::DARKVOID
+                | Choices::TAUNT
+                | Choices::ENCORE
+                | Choices::WHIRLWIND
+                | Choices::ROAR
+                | Choices::STEALTHROCK
+                | Choices::SPIKES
+                | Choices::TOXICSPIKES
+                | Choices::STICKYWEB
+                | Choices::LEECHSEED
+                | Choices::PARTINGSHOT
+                | Choices::MEMENTO
+        )
+    {
+        return RootS1GuardKind::ImmuneBackfire;
+    }
+
+    if def_ab == Abilities::GOODASGOLD
+        && matches!(
+            id,
+            Choices::TOXIC
+                | Choices::POISONPOWDER
+                | Choices::POISONGAS
+                | Choices::WILLOWISP
+                | Choices::THUNDERWAVE
+                | Choices::GLARE
+                | Choices::YAWN
+                | Choices::SPORE
+                | Choices::SLEEPPOWDER
+                | Choices::HYPNOSIS
+                | Choices::DARKVOID
+                | Choices::TAUNT
+                | Choices::ENCORE
+                | Choices::WHIRLWIND
+                | Choices::ROAR
+                | Choices::LEECHSEED
+                | Choices::PARTINGSHOT
+                | Choices::MEMENTO
+                | Choices::DEFOG
+        )
+    {
+        return RootS1GuardKind::ImmuneSoft;
+    }
+
+    if matches!(
+        id,
+        Choices::TOXIC | Choices::POISONPOWDER | Choices::POISONGAS
+    ) {
+        if def_ab == Abilities::POISONHEAL && def.status == PokemonStatus::NONE {
+            return RootS1GuardKind::ImmuneBackfire;
+        }
+        if def.status != PokemonStatus::NONE
+            || ((!matches!(att.ability, Abilities::CORROSION) || gas)
+                && (def_has(PokemonType::STEEL) || def_has(PokemonType::POISON)))
+            || matches!(
+                def_ab,
+                Abilities::IMMUNITY | Abilities::COMATOSE | Abilities::PURIFYINGSALT
+            )
+        {
+            return RootS1GuardKind::ImmuneSoft;
+        }
+    }
+
+    if id == Choices::WILLOWISP {
+        if matches!(
+            def_ab,
+            Abilities::WELLBAKEDBODY | Abilities::FLASHFIRE | Abilities::THERMALEXCHANGE
+        ) {
+            return RootS1GuardKind::ImmuneBackfire;
+        }
+        if def.status != PokemonStatus::NONE
+            || def_has(PokemonType::FIRE)
+            || matches!(
+                def_ab,
+                Abilities::WATERBUBBLE | Abilities::COMATOSE | Abilities::PURIFYINGSALT
+            )
+        {
+            return RootS1GuardKind::ImmuneSoft;
+        }
+    }
+
+    if id == Choices::THUNDERWAVE {
+        if matches!(
+            def_ab,
+            Abilities::VOLTABSORB | Abilities::LIGHTNINGROD | Abilities::MOTORDRIVE
+        ) {
+            return RootS1GuardKind::ImmuneBackfire;
+        }
+        if def.status != PokemonStatus::NONE
+            || def_has(PokemonType::GROUND)
+            || def_has(PokemonType::ELECTRIC)
+            || matches!(def_ab, Abilities::COMATOSE | Abilities::PURIFYINGSALT)
+        {
+            return RootS1GuardKind::ImmuneSoft;
+        }
+    }
+
+    if matches!(
+        id,
+        Choices::SPORE
+            | Choices::SLEEPPOWDER
+            | Choices::YAWN
+            | Choices::HYPNOSIS
+            | Choices::DARKVOID
+            | Choices::GLARE
+    ) && (def.status != PokemonStatus::NONE
+        || matches!(def_ab, Abilities::COMATOSE | Abilities::PURIFYINGSALT)
+        || (matches!(id, Choices::SPORE | Choices::SLEEPPOWDER) && def_has(PokemonType::GRASS)))
+    {
+        return RootS1GuardKind::ImmuneSoft;
+    }
+
+    if is_direct_heal(id)
+        && !s1_faster
+        && att.hp >= att.maxhp
+        && !matches!(
+            att.ability,
+            Abilities::MULTISCALE | Abilities::SHADOWSHIELD | Abilities::TERASHELL
+        )
+    {
+        return RootS1GuardKind::SlowerFullHpHeal;
+    }
+
+    RootS1GuardKind::None
+}
+
+pub(crate) fn build_root_s1_guards(
+    state: &State,
+    s1_options: &[MoveChoice],
+    s2_options: &[MoveChoice],
+) -> RootS1Guards {
+    let s1_faster = s1_outspeeds_s2(state);
+    let s1_kinds: Vec<RootS1GuardKind> = s1_options
+        .iter()
+        .map(|mc| classify_s1_root_guard(state, mc, s1_faster))
+        .collect();
+    let att = state.side_one.get_active_immutable();
+    let has_healthy_unflagged_stay = s1_options.iter().zip(s1_kinds.iter()).any(|(mc, kind)| {
+        *kind == RootS1GuardKind::None
+            && match mc {
+                MoveChoice::Move(i) | MoveChoice::MoveTera(i) | MoveChoice::MoveMega(i) => {
+                    att.moves[i].pp > 4
+                }
+                MoveChoice::Struggle => true,
+                _ => false,
+            }
+    });
+    let active = !is_pp_stall_state(state)
+        && s1_kinds.iter().any(|k| *k != RootS1GuardKind::None)
+        && has_healthy_unflagged_stay;
+
+    let def = state.side_two.get_active_immutable();
+    let s1_sc = &state.side_one.side_conditions;
+    let mut s2_is_switch = Vec::with_capacity(s2_options.len());
+    let mut s2_heal_punish = Vec::with_capacity(s2_options.len());
+    for mc in s2_options {
+        match mc {
+            MoveChoice::Switch(_) => {
+                s2_is_switch.push(true);
+                s2_heal_punish.push(1.0);
+            }
+            MoveChoice::Move(i) | MoveChoice::MoveTera(i) | MoveChoice::MoveMega(i) => {
+                s2_is_switch.push(false);
+                let mv = &def.moves[i];
+                let ch = &mv.choice;
+                if ch.category != MoveCategory::Status {
+                    s2_heal_punish.push(0.0);
+                } else {
+                    let is_setup = ch
+                        .boost
+                        .as_ref()
+                        .is_some_and(|b| matches!(b.target, MoveTarget::User));
+                    let is_unmaxed_hazard = (mv.id == Choices::STEALTHROCK
+                        && s1_sc.stealth_rock == 0)
+                        || (mv.id == Choices::SPIKES && s1_sc.spikes < 3)
+                        || (mv.id == Choices::TOXICSPIKES && s1_sc.toxic_spikes < 2)
+                        || (mv.id == Choices::STICKYWEB && s1_sc.sticky_web == 0);
+                    let high_punish = is_setup
+                        || is_unmaxed_hazard
+                        || matches!(
+                            mv.id,
+                            Choices::SUBSTITUTE | Choices::ENCORE | Choices::TAUNT
+                        );
+                    s2_heal_punish.push(if high_punish { 1.8 } else { 1.0 });
+                }
+            }
+            _ => {
+                s2_is_switch.push(false);
+                s2_heal_punish.push(0.0);
+            }
+        }
+    }
+
+    RootS1Guards {
+        active,
+        s1_kinds,
+        s2_is_switch,
+        s2_heal_punish,
+    }
+}
+
+pub(crate) fn root_s1_guard_penalty(
+    guards: &RootS1Guards,
+    s1_idx: usize,
+    s2_sw_share: f32,
+    s2_heal_punish_avg: f32,
+) -> f32 {
+    if !guards.active {
+        return 0.0;
+    }
+    match guards
+        .s1_kinds
+        .get(s1_idx)
+        .copied()
+        .unwrap_or(RootS1GuardKind::None)
+    {
+        RootS1GuardKind::None => 0.0,
+        RootS1GuardKind::ImmuneSoft => {
+            if s2_sw_share >= 0.45 {
+                0.0
+            } else {
+                0.18 * (1.0 - s2_sw_share / 0.45)
+            }
+        }
+        RootS1GuardKind::ImmuneBackfire => {
+            if s2_sw_share >= 0.65 {
+                0.0
+            } else {
+                0.28 * (1.0 - s2_sw_share / 0.65)
+            }
+        }
+        RootS1GuardKind::SlowerFullHpHeal => {
+            if s2_heal_punish_avg <= 0.15 {
+                0.0
+            } else {
+                0.14 * (s2_heal_punish_avg - 0.15).min(1.5)
+            }
+        }
+    }
+}
+
+pub(crate) fn filter_root_noop_moves(
+    state: &State,
+    options: Vec<MoveChoice>,
+    opp_can_switch: bool,
+) -> Vec<MoveChoice> {
+    if options.len() <= 1 || is_pp_stall_state(state) {
+        return options;
+    }
+    let s1 = &state.side_one;
+    let active = s1.get_active_immutable();
+    let s1_faster = s1_outspeeds_s2(state);
     let is_ghost =
         active.types.0 == PokemonType::GHOST || active.types.1 == PokemonType::GHOST;
 
@@ -855,7 +1254,14 @@ pub(crate) fn filter_root_noop_moves(
         if capped_boost {
             return true;
         }
-        is_direct_heal(id) && active.hp >= active.maxhp && s1_faster
+        if is_direct_heal(id) && active.hp >= active.maxhp && s1_faster {
+            return true;
+        }
+        !opp_can_switch
+            && matches!(
+                classify_s1_root_guard(state, mc, s1_faster),
+                RootS1GuardKind::ImmuneSoft | RootS1GuardKind::ImmuneBackfire
+            )
     };
 
     let kept: Vec<MoveChoice> = options.iter().copied().filter(|mc| !is_noop(mc)).collect();
@@ -887,7 +1293,11 @@ pub fn perform_mcts_with_priors(
     minimax_alpha: f32,
     opp_move_priors: &[(String, f32)],
 ) -> MctsResult {
-    let side_one_options = filter_root_noop_moves(state, side_one_options);
+    let opp_can_switch = side_two_options
+        .iter()
+        .any(|mc| matches!(mc, MoveChoice::Switch(_)));
+    let side_one_options = filter_root_noop_moves(state, side_one_options, opp_can_switch);
+    let root_s1_guards = build_root_s1_guards(state, &side_one_options, &side_two_options);
     let opp_stay_floor = sanitize_opp_stay_floor(opp_stay_floor);
     let minimax_alpha = sanitize_root_minimax_alpha(minimax_alpha);
     let s2_priors = align_opp_move_priors(state, &side_two_options, opp_move_priors);
@@ -924,6 +1334,7 @@ pub fn perform_mcts_with_priors(
         gamma_eff,
         &mut root_pairs,
         &s2_priors,
+        Some(&root_s1_guards),
     );
 
     let result = MctsResult {
@@ -1313,43 +1724,43 @@ mod tests {
 
         // 1. All 3 no-ops pruned when healthy stay move exists.
         let st = base_state();
-        let kept = filter_root_noop_moves(&st, all_opts.clone());
+        let kept = filter_root_noop_moves(&st, all_opts.clone(), true);
         assert_eq!(kept, vec![MoveChoice::Move(PokemonMoveIndex::M0)]);
 
         // 2. Sleep Talk kept while asleep.
         let mut st_slp = base_state();
         st_slp.side_one.pokemon[PokemonIndex::P0].status = PokemonStatus::SLEEP;
-        let kept = filter_root_noop_moves(&st_slp, all_opts.clone());
+        let kept = filter_root_noop_moves(&st_slp, all_opts.clone(), true);
         assert!(kept.contains(&MoveChoice::Move(PokemonMoveIndex::M1)));
 
         // 3. Recover kept when slower or below max HP.
         let mut st_slow = base_state();
         st_slow.side_two.pokemon[PokemonIndex::P0].speed = 300;
-        assert!(filter_root_noop_moves(&st_slow, all_opts.clone())
+        assert!(filter_root_noop_moves(&st_slow, all_opts.clone(), true)
             .contains(&MoveChoice::Move(PokemonMoveIndex::M3)));
         let mut st_hurt = base_state();
         st_hurt.side_one.pokemon[PokemonIndex::P0].hp = 299;
-        assert!(filter_root_noop_moves(&st_hurt, all_opts.clone())
+        assert!(filter_root_noop_moves(&st_hurt, all_opts.clone(), true)
             .contains(&MoveChoice::Move(PokemonMoveIndex::M3)));
 
         // 4. Curse kept when Ghost-type or below +6.
         let mut st_ghost = base_state();
         st_ghost.side_one.pokemon[PokemonIndex::P0].types =
             (PokemonType::GHOST, PokemonType::TYPELESS);
-        assert!(filter_root_noop_moves(&st_ghost, all_opts.clone())
+        assert!(filter_root_noop_moves(&st_ghost, all_opts.clone(), true)
             .contains(&MoveChoice::Move(PokemonMoveIndex::M2)));
         let mut st_low_boost = base_state();
         st_low_boost.side_one.attack_boost = 5;
-        assert!(filter_root_noop_moves(&st_low_boost, all_opts.clone())
+        assert!(filter_root_noop_moves(&st_low_boost, all_opts.clone(), true)
             .contains(&MoveChoice::Move(PokemonMoveIndex::M2)));
 
         // 5. PP-stall guard: keep all options when heal PP <= 3 or stay move PP <= 4.
         let mut st_low_heal = base_state();
         st_low_heal.side_one.pokemon[PokemonIndex::P0].moves.m3.pp = 3;
-        assert_eq!(filter_root_noop_moves(&st_low_heal, all_opts.clone()).len(), 4);
+        assert_eq!(filter_root_noop_moves(&st_low_heal, all_opts.clone(), true).len(), 4);
         let mut st_low_stay = base_state();
         st_low_stay.side_one.pokemon[PokemonIndex::P0].moves.m0.pp = 4;
-        assert_eq!(filter_root_noop_moves(&st_low_stay, all_opts.clone()).len(), 4);
+        assert_eq!(filter_root_noop_moves(&st_low_stay, all_opts.clone(), true).len(), 4);
 
         // 6. No-forced-switch guard: keep all options if only Switch would remain.
         let st_sw = base_state();
@@ -1357,6 +1768,107 @@ mod tests {
             MoveChoice::Move(PokemonMoveIndex::M1),
             MoveChoice::Switch(PokemonIndex::P1),
         ];
-        assert_eq!(filter_root_noop_moves(&st_sw, sw_opts.clone()), sw_opts);
+        assert_eq!(filter_root_noop_moves(&st_sw, sw_opts.clone(), true), sw_opts);
+    }
+
+    #[test]
+    fn root_s1_guards_penalize_immune_stay_but_allow_switch_catch() {
+        use crate::choices::{Choices, MOVES};
+        use crate::state::{Move, PokemonIndex, PokemonMoveIndex, PokemonType};
+
+        let mv = |id: Choices, pp: i8| Move {
+            id,
+            pp,
+            disabled: false,
+            choice: MOVES.get(&id).unwrap().clone(),
+        };
+        let mut st = State::default();
+        for idx in [
+            PokemonIndex::P2,
+            PokemonIndex::P3,
+            PokemonIndex::P4,
+            PokemonIndex::P5,
+        ] {
+            st.side_one.pokemon[idx].hp = 0;
+            st.side_two.pokemon[idx].hp = 0;
+        }
+        st.side_one.pokemon[PokemonIndex::P1].hp = 0;
+        st.side_one.pokemon[PokemonIndex::P0].moves.m0 = mv(Choices::EARTHQUAKE, 16);
+        st.side_one.pokemon[PokemonIndex::P0].moves.m1 = mv(Choices::TOXIC, 16);
+        st.side_two.pokemon[PokemonIndex::P0].types = (PokemonType::POISON, PokemonType::DRAGON);
+        st.side_two.pokemon[PokemonIndex::P0].moves.m0 = mv(Choices::RECOVER, 8);
+
+        let s1 = vec![
+            MoveChoice::Move(PokemonMoveIndex::M0),
+            MoveChoice::Move(PokemonMoveIndex::M1),
+        ];
+        let s2_with_sw = vec![
+            MoveChoice::Move(PokemonMoveIndex::M0),
+            MoveChoice::Switch(PokemonIndex::P1),
+        ];
+        let g = build_root_s1_guards(&st, &s1, &s2_with_sw);
+        assert!(g.active);
+        assert_eq!(g.s1_kinds[1], RootS1GuardKind::ImmuneSoft);
+        // Stay-in -> penalized; likely switch -> zero penalty.
+        assert!(root_s1_guard_penalty(&g, 1, 0.10, 0.0) > 0.10);
+        assert_eq!(root_s1_guard_penalty(&g, 1, 0.55, 0.0), 0.0);
+
+        // No switch available -> hard-pruned by filter_root_noop_moves.
+        let pruned = filter_root_noop_moves(&st, s1.clone(), false);
+        assert_eq!(pruned, vec![MoveChoice::Move(PokemonMoveIndex::M0)]);
+    }
+
+    #[test]
+    fn root_s1_guards_penalize_slower_full_hp_heal_vs_setup_and_hazards_but_exempt_multiscale() {
+        use crate::choices::{Choices, MOVES};
+        use crate::engine::abilities::Abilities;
+        use crate::state::{Move, PokemonIndex, PokemonMoveIndex};
+
+        let mv = |id: Choices, pp: i8| Move {
+            id,
+            pp,
+            disabled: false,
+            choice: MOVES.get(&id).unwrap().clone(),
+        };
+        let mut st = State::default();
+        for idx in [
+            PokemonIndex::P1,
+            PokemonIndex::P2,
+            PokemonIndex::P3,
+            PokemonIndex::P4,
+            PokemonIndex::P5,
+        ] {
+            st.side_one.pokemon[idx].hp = 0;
+            st.side_two.pokemon[idx].hp = 0;
+        }
+        st.side_one.pokemon[PokemonIndex::P0].hp = 300;
+        st.side_one.pokemon[PokemonIndex::P0].maxhp = 300;
+        st.side_one.pokemon[PokemonIndex::P0].speed = 100;
+        st.side_one.pokemon[PokemonIndex::P0].moves.m0 = mv(Choices::SALTCURE, 16);
+        st.side_one.pokemon[PokemonIndex::P0].moves.m1 = mv(Choices::RECOVER, 8);
+        st.side_two.pokemon[PokemonIndex::P0].speed = 250;
+        st.side_two.pokemon[PokemonIndex::P0].moves.m0 = mv(Choices::CALMMIND, 16);
+        st.side_two.pokemon[PokemonIndex::P0].moves.m1 = mv(Choices::MOONGEISTBEAM, 8);
+
+        let s1 = vec![
+            MoveChoice::Move(PokemonMoveIndex::M0),
+            MoveChoice::Move(PokemonMoveIndex::M1),
+        ];
+        let s2 = vec![
+            MoveChoice::Move(PokemonMoveIndex::M0),
+            MoveChoice::Move(PokemonMoveIndex::M1),
+        ];
+        let g = build_root_s1_guards(&st, &s1, &s2);
+        assert!(g.active);
+        assert_eq!(g.s1_kinds[1], RootS1GuardKind::SlowerFullHpHeal);
+        assert_eq!(g.s2_heal_punish, vec![1.8, 0.0]);
+        assert!(root_s1_guard_penalty(&g, 1, 0.0, 0.9) > 0.05);
+        assert_eq!(root_s1_guard_penalty(&g, 1, 0.0, 0.1), 0.0);
+
+        // Multiscale exempts slower full-HP Roost/Recover.
+        st.side_one.pokemon[PokemonIndex::P0].ability = Abilities::MULTISCALE;
+        let g_ms = build_root_s1_guards(&st, &s1, &s2);
+        assert!(!g_ms.active);
+        assert_eq!(g_ms.s1_kinds[1], RootS1GuardKind::None);
     }
 }

@@ -237,6 +237,7 @@ impl Node {
         gamma_eff: f32,
         root_pairs: Option<&SharedRootPairMatrix>,
         s2_priors: &[f32],
+        root_s1_guards: Option<&crate::mcts::RootS1Guards>,
     ) -> (usize, usize) {
         let options = self.ensure_options(state);
         let parent_visits = self
@@ -244,6 +245,40 @@ impl Node {
             .load(Ordering::Acquire)
             .saturating_add(self.virtual_losses.load(Ordering::Acquire).max(0) as u32)
             .max(1);
+        let (s2_sw_share, s2_heal_punish_avg) = if self.root {
+            root_s1_guards
+                .filter(|g| g.active)
+                .map(|g| {
+                    let mut total: u32 = 0;
+                    let mut sw_v: u32 = 0;
+                    let mut punish_sum: f32 = 0.0;
+                    for (j, n) in options.s2.iter().enumerate() {
+                        let v = n.visits.load(Ordering::Acquire);
+                        total = total.saturating_add(v);
+                        if g.s2_is_switch.get(j).copied().unwrap_or(false) {
+                            sw_v = sw_v.saturating_add(v);
+                        }
+                        punish_sum += (v as f32) * g.s2_heal_punish.get(j).copied().unwrap_or(0.0);
+                    }
+                    if total >= 16 {
+                        (sw_v as f32 / total as f32, punish_sum / total as f32)
+                    } else {
+                        (1.0, 0.0)
+                    }
+                })
+                .unwrap_or((1.0, 0.0))
+        } else {
+            (1.0, 0.0)
+        };
+        let s1_guard_pen = |i: usize| -> f32 {
+            if self.root {
+                root_s1_guards
+                    .map(|g| crate::mcts::root_s1_guard_penalty(g, i, s2_sw_share, s2_heal_punish_avg))
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            }
+        };
         if let (true, Some(rp)) = (self.root, root_pairs) {
             let total_pairs = rp.s1_len * rp.s2_len;
             let warmup_cap = (total_pairs as u32).saturating_mul(crate::mcts::ROOT_PAIR_WARMUP_VISITS);
@@ -283,6 +318,7 @@ impl Node {
                         let worst = rp.worst_s1_score(i, mean);
                         let blended = (1.0 - alpha_eff) * mean + alpha_eff * worst;
                         blended + c * ((parent_visits as f32).ln().max(0.0) / v as f32).sqrt()
+                            - s1_guard_pen(i)
                     };
                     if val > best_ucb {
                         best_ucb = val;
@@ -307,7 +343,20 @@ impl Node {
                 return (chosen_s1, chosen_s2);
             }
         }
-        let s1_index = self.maximize_ucb_for_side(&options.s1, parent_visits);
+        let s1_index = if self.root && root_s1_guards.is_some_and(|g| g.active) {
+            let mut choice = 0;
+            let mut best = f32::MIN;
+            for (i, node) in options.s1.iter().enumerate() {
+                let val = node.ucb1(parent_visits) - s1_guard_pen(i);
+                if val > best {
+                    best = val;
+                    choice = i;
+                }
+            }
+            choice
+        } else {
+            self.maximize_ucb_for_side(&options.s1, parent_visits)
+        };
         let s2_index = if self.root
             && opp_stay_floor > 0.0
             && options
@@ -335,6 +384,7 @@ impl Node {
         gamma_eff: f32,
         root_pairs: Option<&SharedRootPairMatrix>,
         s2_priors: &[f32],
+        root_s1_guards: Option<&crate::mcts::RootS1Guards>,
     ) -> (*const Node, usize, usize) {
         // raw pointers walk both the root (a standalone Arc<Node>) and children
         // (Nodes living inside a branch's Arc<[Node]>) uniformly. every node is
@@ -352,9 +402,10 @@ impl Node {
                     gamma_eff,
                     root_pairs,
                     s2_priors,
+                    root_s1_guards,
                 )
             } else {
-                node.select_move_pair(state, rng, 0.0, 0.0, gamma_eff, None, &[])
+                node.select_move_pair(state, rng, 0.0, 0.0, gamma_eff, None, &[], None)
             };
             let options = node.options.get().expect("options set during selection");
 
@@ -559,6 +610,7 @@ fn mcts_iteration<R: Rng + ?Sized>(
     gamma_eff: f32,
     root_pairs: Option<&SharedRootPairMatrix>,
     s2_priors: &[f32],
+    root_s1_guards: Option<&crate::mcts::RootS1Guards>,
 ) {
     path.clear();
 
@@ -573,6 +625,7 @@ fn mcts_iteration<R: Rng + ?Sized>(
         gamma_eff,
         root_pairs,
         s2_priors,
+        root_s1_guards,
     );
     let leaf = unsafe { &*leaf };
 
@@ -631,6 +684,7 @@ fn run_mcts_loop(
     gamma_eff: f32,
     root_pairs: Option<Arc<SharedRootPairMatrix>>,
     s2_priors: &[f32],
+    root_s1_guards: Option<&crate::mcts::RootS1Guards>,
 ) {
     let mut rng = rng();
     let mut path = Vec::with_capacity(16);
@@ -650,6 +704,7 @@ fn run_mcts_loop(
                 gamma_eff,
                 rp_ref,
                 s2_priors,
+                root_s1_guards,
             );
             current_iterations = started_iterations.fetch_add(1, Ordering::AcqRel);
         }
@@ -752,7 +807,16 @@ pub fn perform_mcts_shared_tree_with_priors(
         &side_two_options,
         opp_move_priors,
     ));
-    let side_one_options = crate::mcts::filter_root_noop_moves(state, side_one_options);
+    let opp_can_switch = side_two_options
+        .iter()
+        .any(|mc| matches!(mc, MoveChoice::Switch(_)));
+    let side_one_options =
+        crate::mcts::filter_root_noop_moves(state, side_one_options, opp_can_switch);
+    let root_s1_guards = Arc::new(crate::mcts::build_root_s1_guards(
+        state,
+        &side_one_options,
+        &side_two_options,
+    ));
     let s1_len = side_one_options.len();
     let s2_len = side_two_options.len();
     let root_pairs = if minimax_alpha > 0.0 && s1_len > 1 && s2_len > 1 {
@@ -777,6 +841,7 @@ pub fn perform_mcts_shared_tree_with_priors(
             let children = children.clone();
             let root_pairs = root_pairs.clone();
             let s2_priors = s2_priors.clone();
+            let root_s1_guards = root_s1_guards.clone();
             let mut worker_state = state.clone();
             let search_limit = if max_iterations > 0 {
                 SearchLimit::Iterations(max_iterations)
@@ -797,6 +862,7 @@ pub fn perform_mcts_shared_tree_with_priors(
                     gamma_eff,
                     root_pairs,
                     &s2_priors,
+                    Some(&root_s1_guards),
                 );
             });
         }
