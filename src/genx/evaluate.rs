@@ -198,7 +198,7 @@ pub(crate) fn sole_immunity_eval() -> f32 {
             .and_then(|v| v.parse::<f32>().ok())
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.0, 40.0))
-            .unwrap_or(15.0)
+            .unwrap_or(0.0)
     })
 }
 
@@ -1308,6 +1308,34 @@ fn used_tera_penalty() -> f32 {
     })
 }
 
+pub(crate) fn tera_alive_scale() -> f32 {
+    static W: OnceLock<f32> = OnceLock::new();
+    *W.get_or_init(|| {
+        std::env::var("POKE_ENGINE_TERA_ALIVE_SCALE")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+            .unwrap_or(0.0)
+    })
+}
+
+pub fn scale_tera_penalty_by_alive(
+    base_pen: f32,
+    our_alive: i8,
+    opp_alive: i8,
+    alive_scale: f32,
+) -> f32 {
+    let pen = base_pen.clamp(-150.0, 0.0);
+    let scale = alive_scale.clamp(0.0, 1.0);
+    if scale <= 0.0 || pen >= 0.0 {
+        return pen;
+    }
+    let avg_alive = 0.5 * (our_alive.clamp(0, 6) as f32 + opp_alive.clamp(0, 6) as f32);
+    let mult = (1.0 + scale * ((avg_alive - 3.5) / 2.5)).max(0.25);
+    (pen * mult).clamp(-150.0, 0.0)
+}
+
 fn wish_eval_weight() -> f32 {
     static W: OnceLock<f32> = OnceLock::new();
     *W.get_or_init(|| {
@@ -1551,7 +1579,12 @@ fn evaluate_side(side: &Side, opp_side: &Side) -> f32 {
         }
     }
     if let Some(pen) = used_tera_pen {
-        score += pen;
+        score += scale_tera_penalty_by_alive(
+            pen,
+            side.visible_alive_pkmn(),
+            opp_side.visible_alive_pkmn(),
+            tera_alive_scale(),
+        );
     }
     score += evaluate_sole_immunity_bonus(side, opp_side, sole_immunity_eval());
 
@@ -2924,5 +2957,18 @@ mod bucket_b_lever_tests {
         opp.get_active().hp = 300;
         side.get_active().hp = 0;
         assert_eq!(evaluate_sole_immunity_bonus(&side, &opp, 15.0), 0.0);
+    }
+
+    #[test]
+    fn tera_alive_scale_adjusts_early_vs_endgame_penalty() {
+        assert_eq!(scale_tera_penalty_by_alive(-30.0, 6, 6, 0.0), -30.0);
+        assert_eq!(scale_tera_penalty_by_alive(-30.0, 1, 1, 0.0), -30.0);
+
+        assert!((scale_tera_penalty_by_alive(-30.0, 6, 6, 0.6) - -48.0).abs() < 1e-4);
+        assert!((scale_tera_penalty_by_alive(-30.0, 5, 5, 0.6) - -40.8).abs() < 1e-4);
+        assert!((scale_tera_penalty_by_alive(-30.0, 4, 3, 0.6) - -30.0).abs() < 1e-4);
+        assert!((scale_tera_penalty_by_alive(-30.0, 1, 1, 0.6) - -12.0).abs() < 1e-4);
+
+        assert_eq!(scale_tera_penalty_by_alive(-120.0, 6, 6, 0.6), -150.0);
     }
 }
