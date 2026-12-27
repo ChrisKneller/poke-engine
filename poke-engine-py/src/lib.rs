@@ -11,8 +11,11 @@ use poke_engine::engine::generate_instructions::{
 use poke_engine::engine::items::Items;
 use poke_engine::engine::state::{MoveChoice, PokemonVolatileStatus, Terrain, Weather};
 use poke_engine::instruction::{Instruction, StateInstructions};
-use poke_engine::mcts::{perform_mcts_with_priors, root_minimax_alpha, MctsResult, MctsSideResult};
-use poke_engine::mcts_threaded::perform_mcts_shared_tree_with_priors;
+use poke_engine::mcts::{
+    perform_mcts_with_side_priors, root_minimax_alpha, root_s1_prior_c, root_s2_prior_c,
+    MctsResult, MctsSideResult,
+};
+use poke_engine::mcts_threaded::perform_mcts_shared_tree_with_side_priors;
 use poke_engine::pokemon::PokemonName;
 use poke_engine::search::iterative_deepen_expectiminimax;
 use poke_engine::state::{
@@ -966,7 +969,7 @@ impl PyIterativeDeepeningResult {
 }
 
 #[pyfunction]
-#[pyo3(signature = (py_state, duration_ms, iterations=0, threads=1, opp_stay_floor=0.0, opp_move_priors=None))]
+#[pyo3(signature = (py_state, duration_ms, iterations=0, threads=1, opp_stay_floor=0.0, opp_move_priors=None, our_move_priors=None))]
 fn mcts(
     py: Python<'_>,
     py_state: PyState,
@@ -975,6 +978,7 @@ fn mcts(
     threads: usize,
     opp_stay_floor: f32,
     opp_move_priors: Option<Vec<(String, f32)>>,
+    our_move_priors: Option<Vec<(String, f32)>>,
 ) -> PyResult<PyMctsResult> {
     let mut state: State = py_state.into();
     let duration = Duration::from_millis(duration_ms);
@@ -983,7 +987,10 @@ fn mcts(
     } else {
         opp_stay_floor.clamp(0.0, 0.95)
     };
-    let priors = opp_move_priors.unwrap_or_default();
+    let s2_priors = opp_move_priors.unwrap_or_default();
+    let s1_priors = our_move_priors.unwrap_or_default();
+    let s1_c = root_s1_prior_c();
+    let s2_c = root_s2_prior_c();
     let alpha = root_minimax_alpha();
     let mcts_result = py.detach(|| {
         let (s1_options, s2_options) = state.root_get_all_options();
@@ -991,7 +998,7 @@ fn mcts(
             iterations = 100; // if there's only one option, force a quick exit
         }
         if threads > 1 {
-            perform_mcts_shared_tree_with_priors(
+            perform_mcts_shared_tree_with_side_priors(
                 &mut state,
                 s1_options,
                 s2_options,
@@ -1000,10 +1007,13 @@ fn mcts(
                 threads,
                 stay_floor,
                 alpha,
-                &priors,
+                &s1_priors,
+                &s2_priors,
+                s1_c,
+                s2_c,
             )
         } else {
-            perform_mcts_with_priors(
+            perform_mcts_with_side_priors(
                 &mut state,
                 s1_options,
                 s2_options,
@@ -1011,7 +1021,10 @@ fn mcts(
                 iterations,
                 stay_floor,
                 alpha,
-                &priors,
+                &s1_priors,
+                &s2_priors,
+                s1_c,
+                s2_c,
             )
         }
     });

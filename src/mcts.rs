@@ -62,23 +62,23 @@ pub(crate) fn sanitize_opp_stay_floor(opp_stay_floor: f32) -> f32 {
     }
 }
 
-pub(crate) fn align_opp_move_priors(
-    state: &State,
-    s2_options: &[MoveChoice],
+pub(crate) fn align_side_move_priors(
+    side: &crate::state::Side,
+    options: &[MoveChoice],
     priors: &[(String, f32)],
 ) -> Vec<f32> {
-    if priors.is_empty() || s2_options.is_empty() {
+    if priors.is_empty() || options.is_empty() {
         return Vec::new();
     }
-    let mut aligned = vec![0.0_f32; s2_options.len()];
+    let mut aligned = vec![0.0_f32; options.len()];
     let mut sum = 0.0_f32;
     for (raw, p) in priors {
         if !p.is_finite() || *p <= 0.0 {
             continue;
         }
         let key = raw.trim().strip_prefix("switch ").unwrap_or(raw.trim());
-        if let Some(mc) = MoveChoice::from_string(key, &state.side_two) {
-            if let Some(idx) = s2_options.iter().position(|opt| *opt == mc) {
+        if let Some(mc) = MoveChoice::from_string(key, side) {
+            if let Some(idx) = options.iter().position(|opt| *opt == mc) {
                 let w = p.clamp(0.0, 1.0);
                 aligned[idx] += w;
                 sum += w;
@@ -93,10 +93,62 @@ pub(crate) fn align_opp_move_priors(
     if sum > 0.0 { aligned } else { Vec::new() }
 }
 
+pub(crate) fn align_opp_move_priors(
+    state: &State,
+    s2_options: &[MoveChoice],
+    priors: &[(String, f32)],
+) -> Vec<f32> {
+    align_side_move_priors(&state.side_two, s2_options, priors)
+}
+
+pub fn root_s1_prior_c() -> f32 {
+    static C: OnceLock<f32> = OnceLock::new();
+    *C.get_or_init(|| {
+        std::env::var("POKE_ENGINE_ROOT_S1_PRIOR_C")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 2.0))
+            .unwrap_or(0.0)
+    })
+}
+
+pub fn root_s2_prior_c() -> f32 {
+    static C: OnceLock<f32> = OnceLock::new();
+    *C.get_or_init(|| {
+        std::env::var("POKE_ENGINE_ROOT_S2_PRIOR_C")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 2.0))
+            .unwrap_or(0.0)
+    })
+}
+
 #[inline]
 pub(crate) fn opp_prior_bonus(prior: f32, visits: u32) -> f32 {
     if prior > 0.0 {
         0.35 * prior / (1.0 + (visits as f32) / 40.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+pub(crate) fn root_prior_bonus(
+    prior: f32,
+    visits: u32,
+    parent_visits: u32,
+    puct_c: f32,
+    legacy_s2: bool,
+) -> f32 {
+    if prior <= 0.0 {
+        return 0.0;
+    }
+    if puct_c > 0.0 {
+        puct_c * prior * (parent_visits.max(1) as f32).sqrt() / (1.0 + visits as f32)
+    } else if legacy_s2 {
+        opp_prior_bonus(prior, visits)
     } else {
         0.0
     }
@@ -318,11 +370,22 @@ impl Node {
     }
 
     pub fn maximize_ucb_for_side_with_priors(&self, side_map: &[MoveNode], priors: &[f32]) -> usize {
+        self.maximize_ucb_for_side_with_puct(side_map, priors, 0.0, true)
+    }
+
+    pub fn maximize_ucb_for_side_with_puct(
+        &self,
+        side_map: &[MoveNode],
+        priors: &[f32],
+        puct_c: f32,
+        legacy_s2: bool,
+    ) -> usize {
         let mut choice = 0;
         let mut best_ucb1 = f32::MIN;
         for (index, node) in side_map.iter().enumerate() {
             let p = if self.root { priors.get(index).copied().unwrap_or(0.0) } else { 0.0 };
-            let this_ucb1 = node.ucb1(self.times_visited) + opp_prior_bonus(p, node.visits);
+            let this_ucb1 = node.ucb1(self.times_visited)
+                + root_prior_bonus(p, node.visits, self.times_visited, puct_c, legacy_s2);
             if this_ucb1 > best_ucb1 {
                 best_ucb1 = this_ucb1;
                 choice = index;
@@ -340,6 +403,16 @@ impl Node {
         side_map: &[MoveNode],
         priors: &[f32],
     ) -> Option<usize> {
+        self.maximize_ucb_for_side_stay_only_with_puct(side_map, priors, 0.0, true)
+    }
+
+    pub fn maximize_ucb_for_side_stay_only_with_puct(
+        &self,
+        side_map: &[MoveNode],
+        priors: &[f32],
+        puct_c: f32,
+        legacy_s2: bool,
+    ) -> Option<usize> {
         let mut choice: Option<usize> = None;
         let mut best_ucb1 = f32::MIN;
         for (index, node) in side_map.iter().enumerate() {
@@ -347,7 +420,8 @@ impl Node {
                 continue;
             }
             let p = if self.root { priors.get(index).copied().unwrap_or(0.0) } else { 0.0 };
-            let this_ucb1 = node.ucb1(self.times_visited) + opp_prior_bonus(p, node.visits);
+            let this_ucb1 = node.ucb1(self.times_visited)
+                + root_prior_bonus(p, node.visits, self.times_visited, puct_c, legacy_s2);
             if choice.is_none() || this_ucb1 > best_ucb1 {
                 best_ucb1 = this_ucb1;
                 choice = Some(index);
@@ -365,7 +439,10 @@ impl Node {
         minimax_alpha: f32,
         gamma_eff: f32,
         root_pairs: Option<&RootPairMatrix>,
+        s1_priors: &[f32],
         s2_priors: &[f32],
+        s1_puct_c: f32,
+        s2_puct_c: f32,
         root_s1_guards: Option<&RootS1Guards>,
     ) -> (*mut Node, usize, usize) {
         if self.s1_options.is_none() {
@@ -438,6 +515,13 @@ impl Node {
                         let worst = rp.worst_s1_score(i, mean);
                         let blended = (1.0 - alpha_eff) * mean + alpha_eff * worst;
                         blended + c * ((pv as f32).ln().max(0.0) / node.visits as f32).sqrt()
+                            + root_prior_bonus(
+                                s1_priors.get(i).copied().unwrap_or(0.0),
+                                node.visits,
+                                pv,
+                                s1_puct_c,
+                                false,
+                            )
                             - s1_guard_pen(i)
                     };
                     if val > best_ucb {
@@ -453,10 +537,10 @@ impl Node {
                         .any(|n| matches!(n.move_choice, MoveChoice::Switch(_)))
                     && rng.random::<f32>() < opp_stay_floor
                 {
-                    self.maximize_ucb_for_side_stay_only_with_priors(s2_opts, s2_priors)
-                        .unwrap_or_else(|| self.maximize_ucb_for_side_with_priors(s2_opts, s2_priors))
+                    self.maximize_ucb_for_side_stay_only_with_puct(s2_opts, s2_priors, s2_puct_c, true)
+                        .unwrap_or_else(|| self.maximize_ucb_for_side_with_puct(s2_opts, s2_priors, s2_puct_c, true))
                 } else {
-                    self.maximize_ucb_for_side_with_priors(s2_opts, s2_priors)
+                    self.maximize_ucb_for_side_with_puct(s2_opts, s2_priors, s2_puct_c, true)
                 };
                 (chosen_s1, chosen_s2)
             } else {
@@ -464,7 +548,15 @@ impl Node {
                     let mut choice = 0;
                     let mut best = f32::MIN;
                     for (i, node) in s1_opts.iter().enumerate() {
-                        let val = node.ucb1(self.times_visited) - s1_guard_pen(i);
+                        let val = node.ucb1(self.times_visited)
+                            + root_prior_bonus(
+                                s1_priors.get(i).copied().unwrap_or(0.0),
+                                node.visits,
+                                self.times_visited,
+                                s1_puct_c,
+                                false,
+                            )
+                            - s1_guard_pen(i);
                         if val > best {
                             best = val;
                             choice = i;
@@ -472,7 +564,7 @@ impl Node {
                     }
                     choice
                 } else {
-                    self.maximize_ucb_for_side(s1_opts)
+                    self.maximize_ucb_for_side_with_puct(s1_opts, s1_priors, s1_puct_c, false)
                 };
                 let s2_i = if opp_stay_floor > 0.0
                     && s2_opts
@@ -480,10 +572,10 @@ impl Node {
                         .any(|n| matches!(n.move_choice, MoveChoice::Switch(_)))
                     && rng.random::<f32>() < opp_stay_floor
                 {
-                    self.maximize_ucb_for_side_stay_only_with_priors(s2_opts, s2_priors)
-                        .unwrap_or_else(|| self.maximize_ucb_for_side_with_priors(s2_opts, s2_priors))
+                    self.maximize_ucb_for_side_stay_only_with_puct(s2_opts, s2_priors, s2_puct_c, true)
+                        .unwrap_or_else(|| self.maximize_ucb_for_side_with_puct(s2_opts, s2_priors, s2_puct_c, true))
                 } else {
-                    self.maximize_ucb_for_side_with_priors(s2_opts, s2_priors)
+                    self.maximize_ucb_for_side_with_puct(s2_opts, s2_priors, s2_puct_c, true)
                 };
                 (s1_i, s2_i)
             }
@@ -492,7 +584,15 @@ impl Node {
                 let mut choice = 0;
                 let mut best = f32::MIN;
                 for (i, node) in s1_opts.iter().enumerate() {
-                    let val = node.ucb1(self.times_visited) - s1_guard_pen(i);
+                    let val = node.ucb1(self.times_visited)
+                        + root_prior_bonus(
+                            s1_priors.get(i).copied().unwrap_or(0.0),
+                            node.visits,
+                            self.times_visited,
+                            s1_puct_c,
+                            false,
+                        )
+                        - s1_guard_pen(i);
                     if val > best {
                         best = val;
                         choice = i;
@@ -500,7 +600,7 @@ impl Node {
                 }
                 choice
             } else {
-                self.maximize_ucb_for_side(s1_opts)
+                self.maximize_ucb_for_side_with_puct(s1_opts, s1_priors, s1_puct_c, false)
             };
             let s2_i = if self.root
                 && opp_stay_floor > 0.0
@@ -509,10 +609,10 @@ impl Node {
                     .any(|n| matches!(n.move_choice, MoveChoice::Switch(_)))
                 && rng.random::<f32>() < opp_stay_floor
             {
-                self.maximize_ucb_for_side_stay_only_with_priors(s2_opts, s2_priors)
-                    .unwrap_or_else(|| self.maximize_ucb_for_side_with_priors(s2_opts, s2_priors))
+                self.maximize_ucb_for_side_stay_only_with_puct(s2_opts, s2_priors, s2_puct_c, true)
+                    .unwrap_or_else(|| self.maximize_ucb_for_side_with_puct(s2_opts, s2_priors, s2_puct_c, true))
             } else {
-                self.maximize_ucb_for_side_with_priors(s2_opts, s2_priors)
+                self.maximize_ucb_for_side_with_puct(s2_opts, s2_priors, s2_puct_c, true)
             };
             (s1_i, s2_i)
         };
@@ -522,7 +622,7 @@ impl Node {
                 let child_vec_ptr = child_vector as *mut Box<[Node]>;
                 let chosen_child = self.sample_node(child_vec_ptr, rng);
                 state.apply_instructions(&(*chosen_child).instructions.instruction_list);
-                (*chosen_child).selection(state, children, rng, 0.0, 0.0, gamma_eff, None, &[], None)
+                (*chosen_child).selection(state, children, rng, 0.0, 0.0, gamma_eff, None, &[], &[], 0.0, 0.0, None)
             }
             None => (self as *mut Node, s1_mc_index, s2_mc_index),
         }
@@ -704,7 +804,10 @@ fn mcts_iteration(
     minimax_alpha: f32,
     gamma_eff: f32,
     root_pairs: &mut Option<RootPairMatrix>,
+    s1_priors: &[f32],
     s2_priors: &[f32],
+    s1_puct_c: f32,
+    s2_puct_c: f32,
     root_s1_guards: Option<&RootS1Guards>,
 ) {
     let (mut new_node, s1_move, s2_move) = unsafe {
@@ -716,7 +819,10 @@ fn mcts_iteration(
             minimax_alpha,
             gamma_eff,
             root_pairs.as_ref(),
+            s1_priors,
             s2_priors,
+            s1_puct_c,
+            s2_puct_c,
             root_s1_guards,
         )
     };
@@ -740,7 +846,10 @@ fn run_mcts_loop(
     minimax_alpha: f32,
     gamma_eff: f32,
     root_pairs: &mut Option<RootPairMatrix>,
+    s1_priors: &[f32],
     s2_priors: &[f32],
+    s1_puct_c: f32,
+    s2_puct_c: f32,
     root_s1_guards: Option<&RootS1Guards>,
 ) {
     let mut rng = rng();
@@ -757,7 +866,10 @@ fn run_mcts_loop(
                 minimax_alpha,
                 gamma_eff,
                 root_pairs,
+                s1_priors,
                 s2_priors,
+                s1_puct_c,
+                s2_puct_c,
                 root_s1_guards,
             );
         }
@@ -1293,6 +1405,34 @@ pub fn perform_mcts_with_priors(
     minimax_alpha: f32,
     opp_move_priors: &[(String, f32)],
 ) -> MctsResult {
+    perform_mcts_with_side_priors(
+        state,
+        side_one_options,
+        side_two_options,
+        max_time,
+        max_iterations,
+        opp_stay_floor,
+        minimax_alpha,
+        &[],
+        opp_move_priors,
+        root_s1_prior_c(),
+        root_s2_prior_c(),
+    )
+}
+
+pub fn perform_mcts_with_side_priors(
+    state: &mut State,
+    side_one_options: Vec<MoveChoice>,
+    side_two_options: Vec<MoveChoice>,
+    max_time: Duration,
+    max_iterations: u32,
+    opp_stay_floor: f32,
+    minimax_alpha: f32,
+    our_move_priors: &[(String, f32)],
+    opp_move_priors: &[(String, f32)],
+    s1_puct_c: f32,
+    s2_puct_c: f32,
+) -> MctsResult {
     let opp_can_switch = side_two_options
         .iter()
         .any(|mc| matches!(mc, MoveChoice::Switch(_)));
@@ -1300,7 +1440,8 @@ pub fn perform_mcts_with_priors(
     let root_s1_guards = build_root_s1_guards(state, &side_one_options, &side_two_options);
     let opp_stay_floor = sanitize_opp_stay_floor(opp_stay_floor);
     let minimax_alpha = sanitize_root_minimax_alpha(minimax_alpha);
-    let s2_priors = align_opp_move_priors(state, &side_two_options, opp_move_priors);
+    let s1_priors = align_side_move_priors(&state.side_one, &side_one_options, our_move_priors);
+    let s2_priors = align_side_move_priors(&state.side_two, &side_two_options, opp_move_priors);
     let s1_len = side_one_options.len();
     let s2_len = side_two_options.len();
     let mut root_pairs = if minimax_alpha > 0.0 && s1_len > 1 && s2_len > 1 {
@@ -1333,7 +1474,10 @@ pub fn perform_mcts_with_priors(
         minimax_alpha,
         gamma_eff,
         &mut root_pairs,
+        &s1_priors,
         &s2_priors,
+        s1_puct_c,
+        s2_puct_c,
         Some(&root_s1_guards),
     );
 
@@ -1671,6 +1815,82 @@ mod tests {
         assert!(
             v_celeb > v_splash,
             "expected celebrate ({}) > splash ({})",
+            v_celeb,
+            v_splash
+        );
+    }
+
+    #[test]
+    fn our_move_priors_steers_s1_when_puct_c_positive_and_noop_when_zero() {
+        use crate::choices::{Choices, MOVES};
+        use crate::state::{Move, PokemonIndex};
+
+        let mut st = State::default();
+        for idx in [
+            PokemonIndex::P1,
+            PokemonIndex::P2,
+            PokemonIndex::P3,
+            PokemonIndex::P4,
+            PokemonIndex::P5,
+        ] {
+            st.side_one.pokemon[idx].hp = 0;
+            st.side_two.pokemon[idx].hp = 0;
+        }
+        st.side_one.pokemon[PokemonIndex::P0].hp = 300;
+        st.side_one.pokemon[PokemonIndex::P0].maxhp = 300;
+        st.side_one.pokemon[PokemonIndex::P0].moves.m0 = Move {
+            id: Choices::SPLASH,
+            pp: 40,
+            disabled: false,
+            choice: MOVES.get(&Choices::SPLASH).unwrap().clone(),
+        };
+        st.side_one.pokemon[PokemonIndex::P0].moves.m1 = Move {
+            id: Choices::CELEBRATE,
+            pp: 40,
+            disabled: false,
+            choice: MOVES.get(&Choices::CELEBRATE).unwrap().clone(),
+        };
+        st.side_two.pokemon[PokemonIndex::P0].hp = 300;
+        st.side_two.pokemon[PokemonIndex::P0].maxhp = 300;
+        st.side_two.pokemon[PokemonIndex::P0].moves.m0 = Move {
+            id: Choices::SPLASH,
+            pp: 40,
+            disabled: false,
+            choice: MOVES.get(&Choices::SPLASH).unwrap().clone(),
+        };
+
+        let (s1, s2) = st.root_get_all_options();
+        let priors = vec![("celebrate".to_string(), 0.95_f32)];
+        assert_eq!(root_prior_bonus(0.95, 5, 100, 0.0, false), 0.0);
+        assert!(root_prior_bonus(0.95, 5, 100, 0.5, false) > 0.5);
+        let res = perform_mcts_with_side_priors(
+            &mut st,
+            s1,
+            s2,
+            Duration::from_millis(50),
+            80,
+            0.0,
+            0.0,
+            &priors,
+            &[],
+            0.8,
+            0.0,
+        );
+        let v_splash = res
+            .s1
+            .iter()
+            .find(|r| r.move_choice.to_string(&st.side_one) == "splash")
+            .unwrap()
+            .visits;
+        let v_celeb = res
+            .s1
+            .iter()
+            .find(|r| r.move_choice.to_string(&st.side_one) == "celebrate")
+            .unwrap()
+            .visits;
+        assert!(
+            v_celeb > v_splash,
+            "expected s1 celebrate ({}) > splash ({})",
             v_celeb,
             v_splash
         );
