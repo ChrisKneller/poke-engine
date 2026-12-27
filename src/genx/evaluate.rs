@@ -274,6 +274,26 @@ pub(crate) fn alive_bonus() -> f32 {
     })
 }
 
+pub(crate) fn regenerator_eval_weight() -> f32 {
+    static W: OnceLock<f32> = OnceLock::new();
+    *W.get_or_init(|| {
+        std::env::var("POKE_ENGINE_REGENERATOR_EVAL")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 30.0))
+            .unwrap_or(0.0)
+    })
+}
+
+pub fn evaluate_regenerator_bonus(pokemon: &Pokemon, has_switch: bool, weight: f32) -> f32 {
+    if weight > 0.0 && has_switch && pokemon.ability == Abilities::REGENERATOR {
+        weight
+    } else {
+        0.0
+    }
+}
+
 pub fn evaluate_hp_with_concavity(hp_frac: f32, concavity: f32) -> f32 {
     let f = hp_frac.clamp(0.0, 1.0);
     let c = concavity.clamp(0.0, 1.0);
@@ -749,6 +769,7 @@ fn evaluate_pokemon(pokemon: &Pokemon, has_switch: bool) -> f32 {
     }
 
     score += alive_bonus();
+    score += evaluate_regenerator_bonus(pokemon, has_switch, regenerator_eval_weight());
 
     if pp_scale > 0.0 || rec_cliff > 0.0 {
         // Apply zero-anchored PP deficit post-clamp so full-PP mons are unchanged
@@ -2710,6 +2731,18 @@ mod bucket_b_lever_tests {
         assert!(s05 < s15 && s15 < s50 && s50 < POKEMON_HP);
         // Finishing a 15% mon yields strictly higher swing than linear
         assert!(s15 > 15.0);
+    }
+
+    #[test]
+    fn test_regenerator_eval_bonus() {
+        assert_eq!(regenerator_eval_weight(), 0.0);
+        let mut p = Pokemon::default();
+        p.ability = Abilities::REGENERATOR;
+        assert_eq!(evaluate_regenerator_bonus(&p, true, 12.0), 12.0);
+        assert_eq!(evaluate_regenerator_bonus(&p, false, 12.0), 0.0);
+        assert_eq!(evaluate_regenerator_bonus(&p, true, 0.0), 0.0);
+        p.ability = Abilities::UNAWARE;
+        assert_eq!(evaluate_regenerator_bonus(&p, true, 12.0), 0.0);
     }
 
     #[test]
