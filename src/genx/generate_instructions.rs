@@ -2566,12 +2566,13 @@ pub fn generate_instructions_from_move(
         } else {
             Some((fixed_damage, fixed_damage))
         }
-    } else if matches!(choice.multi_hit(), MultiHitMove::TwoToFiveHits)
+    } else if !branch_on_damage
+        && matches!(choice.multi_hit(), MultiHitMove::TwoToFiveHits)
         && attacker.ability != Abilities::SKILLLINK
         && attacker.item == Items::LOADEDDICE
     {
-        // Loaded Dice hits 4 (50%) or 5 (50%) times in Gen 9 (expected 4.5 hits).
-        // Keep hit_count = 4 and scale base power by 1.125 so total expected damage matches 4.5.
+        // Deep unbranched plies: keep hit_count = 4 and scale base power by 1.125
+        // so expected damage matches 4.5 hits without increasing tree branching.
         let mut ld_choice = choice.clone();
         ld_choice.base_power *= 1.125;
         calculate_damage(state, &attacking_side, &ld_choice, DamageRolls::Max)
@@ -2593,55 +2594,34 @@ pub fn generate_instructions_from_move(
     }
 
     // start multi-hit
-    let hit_count;
-    match choice.multi_hit() {
-        MultiHitMove::None => {
-            hit_count = 1;
-        }
-        MultiHitMove::DoubleHit => {
-            hit_count = 2;
-        }
-        MultiHitMove::TripleHit => {
-            hit_count = 3;
-        }
-        MultiHitMove::TwoToFiveHits => {
-            hit_count =
-                if state.get_side(&attacking_side).get_active().ability == Abilities::SKILLLINK {
-                    5
-                } else if state.get_side(&attacking_side).get_active().item == Items::LOADEDDICE {
-                    4
-                } else {
-                    3 // too lazy to implement branching here. Average is 3.2 so this is a fine approximation
-                };
-        }
-        MultiHitMove::PopulationBomb => {
-            // population bomb checks accuracy each time (Wide Lens = 99% per hit -> 90.4% hits all 10)
-            hit_count = if state.get_side(&attacking_side).get_active().item == Items::WIDELENS {
-                10
-            } else {
-                6
-            };
-        }
-        MultiHitMove::TripleAxel => {
-            // triple axel checks accuracy each time but until multi-accuracy is implemented this
-            // is the best we can do
-            hit_count = 3
-        }
-    }
-
-    let (attacker_side, defender_side) = state.get_both_sides(&attacking_side);
+    let (attacker_side, defender_side) = state.get_both_sides_immutable(&attacking_side);
     let attacker_active = attacker_side.get_active_immutable();
-    let defender_active = defender_side.get_active();
+    let defender_active = defender_side.get_active_immutable();
     let gas_active = attacker_active.ability == Abilities::NEUTRALIZINGGAS
         || defender_active.ability == Abilities::NEUTRALIZINGGAS;
     let defender_blocks_crit = !gas_active
         && (defender_active.ability == Abilities::BATTLEARMOR
             || defender_active.ability == Abilities::SHELLARMOR)
         && !ignores_target_ability(attacker_active, choice, &defender_active.ability);
+    let defender_hp = defender_active.hp as i32;
+    let defender_sub_hp = if defender_side
+        .volatile_statuses
+        .contains(&PokemonVolatileStatus::SUBSTITUTE)
+        && !choice.flags.sound
+        && attacker_active.ability != Abilities::INFILTRATOR
+    {
+        defender_side.substitute_health as i32
+    } else {
+        0
+    };
+    let attacker_has_skill_link = attacker_active.ability == Abilities::SKILLLINK;
+    let attacker_has_loaded_dice = attacker_active.item == Items::LOADEDDICE;
+    let attacker_has_wide_lens = attacker_active.item == Items::WIDELENS;
 
+    let base_is_multi_hit = !matches!(choice.multi_hit(), MultiHitMove::None);
     // For multi-hit moves, Multiscale / Shadow Shield / resist berries halve Hit 1 only
     // (Tera Shell halves ALL hits in Gen 9 and is handled in calculate_damage).
-    let halve_first_hit = hit_count > 1
+    let halve_first_hit = base_is_multi_hit
         && !pre_move_tera_shell
         && ({
             let multiscale_or_shadowshield = pre_move_defender_hp == pre_move_defender_maxhp
@@ -2656,132 +2636,248 @@ pub fn generate_instructions_from_move(
             multiscale_or_shadowshield || resist_berry_consumed
         });
 
-    let mut does_damage = false;
-    let (mut branch_damage, mut regular_damage) = (0, 0);
-    let mut branch_instructions: Option<StateInstructions> = None;
-    if let Some((max_damage_dealt, max_crit_damage)) = damage {
-        does_damage = true;
-        let avg_damage_dealt = (max_damage_dealt as f32 * 0.925) as i16;
-        let total_damage_for_per_hit = |per_hit: i16| -> i32 {
-            let first = if halve_first_hit {
-                per_hit / 2
-            } else {
-                per_hit
-            };
-            first as i32 + (hit_count as i32 - 1) * per_hit as i32
-        };
-        let min_per_hit = (max_damage_dealt as f32 * 0.85) as i16;
-        let total_max_damage = total_damage_for_per_hit(max_damage_dealt);
-        let total_min_damage = total_damage_for_per_hit(min_per_hit);
-        let defender_hp = defender_active.hp as i32;
-        if fixed_damage.is_some() {
-            regular_damage = max_damage_dealt;
-        } else if branch_on_damage && total_max_damage >= defender_hp && total_min_damage < defender_hp {
-            let (average_non_kill_damage, num_kill_rolls, kill_per_hit) = if hit_count == 1 {
-                let (avg_non_kill, n_kill) =
-                    compare_health_with_damage_multiples(max_damage_dealt, defender_active.hp);
-                (avg_non_kill, n_kill, defender_active.hp)
-            } else {
-                let mut n_kill: i16 = 0;
-                let mut non_kill_sum: i32 = 0;
-                let mut n_non_kill: i32 = 0;
-                let mut first_kill_per_hit: i16 = max_damage_dealt;
-                for roll in 85..=100 {
-                    let per_hit = (max_damage_dealt as f32 * (roll as f32 / 100.0)) as i16;
-                    if total_damage_for_per_hit(per_hit) >= defender_hp {
-                        if n_kill == 0 {
-                            first_kill_per_hit = per_hit;
-                        }
-                        n_kill += 1;
-                    } else {
-                        non_kill_sum += per_hit as i32;
-                        n_non_kill += 1;
-                    }
-                }
-                let avg_non_kill = if n_non_kill > 0 {
-                    (non_kill_sum / n_non_kill) as i16
-                } else {
-                    0
-                };
-                (avg_non_kill, n_kill, first_kill_per_hit)
-            };
-
-            let crit_rate = if defender_blocks_crit {
-                0.0
-            } else if choice.move_id.guaranteed_crit() {
-                1.0
-            } else if choice.move_id.increased_crit_ratio() {
-                1.0 / 8.0
-            } else {
-                BASE_CRIT_CHANCE
-            };
-
-            // the chance of a branch is the chance of the roll killing + the chance of a crit
-            let branch_chance = ((1.0 - crit_rate) * (num_kill_rolls as f32 / 16.0)) + crit_rate;
-
-            let mut branch_ins = incoming_instructions.clone();
-            branch_ins.update_percentage(branch_chance);
-            branch_instructions = Some(branch_ins);
-            branch_damage = kill_per_hit;
-
-            incoming_instructions.update_percentage(1.0 - branch_chance);
-            regular_damage = average_non_kill_damage;
-        } else if branch_on_damage && total_max_damage < defender_hp {
-            let crit_rate = if defender_blocks_crit {
-                0.0
-            } else if choice.move_id.guaranteed_crit() {
-                1.0
-            } else if choice.move_id.increased_crit_ratio() {
-                1.0 / 8.0
-            } else {
-                BASE_CRIT_CHANCE
-            };
-            let mut branch_ins = incoming_instructions.clone();
-            branch_ins.update_percentage(crit_rate);
-            branch_instructions = Some(branch_ins);
-            branch_damage = (max_crit_damage as f32 * 0.925) as i16;
-            incoming_instructions.update_percentage(1.0 - crit_rate);
-            regular_damage = (max_damage_dealt as f32 * 0.925) as i16;
-        } else if choice.move_id.guaranteed_crit() && !defender_blocks_crit {
-            regular_damage = (max_crit_damage as f32 * 0.925) as i16;
+    let total_damage_for_hits = |hits: i8, per_hit: i16| -> i32 {
+        let first = if halve_first_hit {
+            per_hit / 2
         } else {
-            regular_damage = avg_damage_dealt;
+            per_hit
+        };
+        first as i32 + (hits as i32 - 1) * per_hit as i32
+    };
+
+    let mut hit_branches: [(i8, f32); 4] = [(1, 1.0), (0, 0.0), (0, 0.0), (0, 0.0)];
+    let mut hit_branch_len: usize = 1;
+    match choice.multi_hit() {
+        MultiHitMove::None => {
+            hit_branches[0] = (1, 1.0);
+        }
+        MultiHitMove::DoubleHit => {
+            hit_branches[0] = (2, 1.0);
+        }
+        MultiHitMove::TripleHit => {
+            hit_branches[0] = (3, 1.0);
+        }
+        MultiHitMove::TwoToFiveHits => {
+            if attacker_has_skill_link {
+                hit_branches[0] = (5, 1.0);
+            } else if attacker_has_loaded_dice {
+                if !branch_on_damage {
+                    // Scaled by 1.125x BP above for expected 4.5 hits on unbranched deep plies.
+                    hit_branches[0] = (4, 1.0);
+                } else if let Some((max_damage_dealt, _)) = damage {
+                    let min_per_hit = (max_damage_dealt as f32 * 0.85) as i16;
+                    if defender_sub_hp == 0 && total_damage_for_hits(4, min_per_hit) >= defender_hp
+                    {
+                        // Guaranteed KO even on 4 min rolls; 5th hit cannot change outcome.
+                        hit_branches[0] = (4, 1.0);
+                    } else {
+                        // Exact Gen 9 Loaded Dice distribution: 4 hits (50%) or 5 hits (50%).
+                        hit_branches[0] = (4, 0.5);
+                        hit_branches[1] = (5, 0.5);
+                        hit_branch_len = 2;
+                    }
+                } else {
+                    hit_branches[0] = (4, 1.0);
+                }
+            } else if !branch_on_damage || fixed_damage.is_some() {
+                hit_branches[0] = (3, 1.0); // Gen 5+ average is 3.10 hits
+            } else if let Some((max_damage_dealt, _)) = damage {
+                let min_per_hit = (max_damage_dealt as f32 * 0.85) as i16;
+                let sub_can_differ = defender_sub_hp > 0
+                    && total_damage_for_hits(5, max_damage_dealt) >= defender_sub_hp
+                    && total_damage_for_hits(2, min_per_hit) < defender_sub_hp;
+                if defender_sub_hp == 0 && total_damage_for_hits(2, min_per_hit) >= defender_hp {
+                    hit_branches[0] = (2, 1.0);
+                } else if total_damage_for_hits(5, max_damage_dealt) >= defender_hp
+                    || sub_can_differ
+                {
+                    // Exact Gen 5+ 2-5 hit distribution: 2 (35%), 3 (35%), 4 (15%), 5 (15%).
+                    // Merge consecutive guaranteed-KO hit counts when no Substitute is active.
+                    if defender_sub_hp == 0 && total_damage_for_hits(3, min_per_hit) >= defender_hp
+                    {
+                        hit_branches[0] = (2, 0.35);
+                        hit_branches[1] = (3, 0.65);
+                        hit_branch_len = 2;
+                    } else if defender_sub_hp == 0
+                        && total_damage_for_hits(4, min_per_hit) >= defender_hp
+                    {
+                        hit_branches[0] = (2, 0.35);
+                        hit_branches[1] = (3, 0.35);
+                        hit_branches[2] = (4, 0.30);
+                        hit_branch_len = 3;
+                    } else {
+                        hit_branches = [(2, 0.35), (3, 0.35), (4, 0.15), (5, 0.15)];
+                        hit_branch_len = 4;
+                    }
+                } else {
+                    hit_branches[0] = (3, 1.0); // Gen 5+ average is 3.10 hits
+                }
+            } else {
+                hit_branches[0] = (3, 1.0);
+            }
+        }
+        MultiHitMove::PopulationBomb => {
+            // population bomb checks accuracy each time (Wide Lens = 99% per hit -> 90.4% hits all 10)
+            hit_branches[0] = if attacker_has_wide_lens {
+                (10, 1.0)
+            } else {
+                (6, 1.0)
+            };
+        }
+        MultiHitMove::TripleAxel => {
+            // triple axel checks accuracy each time but until multi-accuracy is implemented this
+            // is the best we can do
+            hit_branches[0] = (3, 1.0);
         }
     }
 
-    if incoming_instructions.percentage != 0.0 {
-        run_move(
-            state,
-            attacking_side,
-            incoming_instructions,
-            hit_count,
-            halve_first_hit,
-            does_damage,
-            regular_damage,
-            choice,
-            defender_choice,
-            &mut final_instructions,
-        );
-    } else {
-        state.reverse_instructions(&incoming_instructions.instruction_list);
-    }
+    let mut base_instructions = Some(incoming_instructions);
+    let mut state_applied = true;
+    for (hit_branch_idx, &(hit_count, hit_prob)) in
+        hit_branches[..hit_branch_len].iter().enumerate()
+    {
+        let mut cur_instructions = if hit_branch_idx + 1 == hit_branch_len {
+            base_instructions.take().unwrap()
+        } else {
+            base_instructions.as_ref().unwrap().clone()
+        };
+        cur_instructions.update_percentage(hit_prob);
 
-    // A branch representing either a roll that kills the opponent or a crit
-    if let Some(branch_ins) = branch_instructions {
-        if branch_ins.percentage != 0.0 {
-            state.apply_instructions(&branch_ins.instruction_list);
+        let mut does_damage = false;
+        let (mut branch_damage, mut regular_damage) = (0, 0);
+        let mut branch_instructions: Option<StateInstructions> = None;
+        if let Some((max_damage_dealt, max_crit_damage)) = damage {
+            does_damage = true;
+            let avg_damage_dealt = (max_damage_dealt as f32 * 0.925) as i16;
+            let total_damage_for_per_hit =
+                |per_hit: i16| -> i32 { total_damage_for_hits(hit_count, per_hit) };
+            let min_per_hit = (max_damage_dealt as f32 * 0.85) as i16;
+            let total_max_damage = total_damage_for_per_hit(max_damage_dealt);
+            let total_min_damage = total_damage_for_per_hit(min_per_hit);
+            if fixed_damage.is_some() {
+                regular_damage = max_damage_dealt;
+            } else if branch_on_damage
+                && total_max_damage >= defender_hp
+                && total_min_damage < defender_hp
+            {
+                let (average_non_kill_damage, num_kill_rolls, kill_per_hit) = if hit_count == 1 {
+                    let (avg_non_kill, n_kill) =
+                        compare_health_with_damage_multiples(max_damage_dealt, defender_hp as i16);
+                    (avg_non_kill, n_kill, defender_hp as i16)
+                } else {
+                    let mut n_kill: i16 = 0;
+                    let mut non_kill_sum: i32 = 0;
+                    let mut n_non_kill: i32 = 0;
+                    let mut first_kill_per_hit: i16 = max_damage_dealt;
+                    for roll in 85..=100 {
+                        let per_hit = (max_damage_dealt as f32 * (roll as f32 / 100.0)) as i16;
+                        if total_damage_for_per_hit(per_hit) >= defender_hp {
+                            if n_kill == 0 {
+                                first_kill_per_hit = per_hit;
+                            }
+                            n_kill += 1;
+                        } else {
+                            non_kill_sum += per_hit as i32;
+                            n_non_kill += 1;
+                        }
+                    }
+                    let avg_non_kill = if n_non_kill > 0 {
+                        (non_kill_sum / n_non_kill) as i16
+                    } else {
+                        0
+                    };
+                    (avg_non_kill, n_kill, first_kill_per_hit)
+                };
+
+                let crit_rate = if defender_blocks_crit {
+                    0.0
+                } else if choice.move_id.guaranteed_crit() {
+                    1.0
+                } else if choice.move_id.increased_crit_ratio() {
+                    1.0 / 8.0
+                } else {
+                    BASE_CRIT_CHANCE
+                };
+
+                // the chance of a branch is the chance of the roll killing + the chance of a crit
+                let branch_chance =
+                    ((1.0 - crit_rate) * (num_kill_rolls as f32 / 16.0)) + crit_rate;
+
+                let mut branch_ins = cur_instructions.clone();
+                branch_ins.update_percentage(branch_chance);
+                branch_instructions = Some(branch_ins);
+                branch_damage = kill_per_hit;
+
+                cur_instructions.update_percentage(1.0 - branch_chance);
+                regular_damage = average_non_kill_damage;
+            } else if branch_on_damage && total_max_damage < defender_hp {
+                let crit_rate = if defender_blocks_crit {
+                    0.0
+                } else if choice.move_id.guaranteed_crit() {
+                    1.0
+                } else if choice.move_id.increased_crit_ratio() {
+                    1.0 / 8.0
+                } else {
+                    BASE_CRIT_CHANCE
+                };
+                let mut branch_ins = cur_instructions.clone();
+                branch_ins.update_percentage(crit_rate);
+                branch_instructions = Some(branch_ins);
+                branch_damage = (max_crit_damage as f32 * 0.925) as i16;
+                cur_instructions.update_percentage(1.0 - crit_rate);
+                regular_damage = (max_damage_dealt as f32 * 0.925) as i16;
+            } else if choice.move_id.guaranteed_crit() && !defender_blocks_crit {
+                regular_damage = (max_crit_damage as f32 * 0.925) as i16;
+            } else {
+                regular_damage = avg_damage_dealt;
+            }
+        }
+
+        if cur_instructions.percentage != 0.0 {
+            if !state_applied {
+                state.apply_instructions(&cur_instructions.instruction_list);
+            }
+            state_applied = false;
             run_move(
                 state,
                 attacking_side,
-                branch_ins,
+                cur_instructions,
                 hit_count,
                 halve_first_hit,
                 does_damage,
-                branch_damage,
+                regular_damage,
                 choice,
                 defender_choice,
                 &mut final_instructions,
             );
+        }
+
+        // A branch representing either a roll that kills the opponent or a crit
+        if let Some(branch_ins) = branch_instructions {
+            if branch_ins.percentage != 0.0 {
+                if !state_applied {
+                    state.apply_instructions(&branch_ins.instruction_list);
+                }
+                state_applied = false;
+                run_move(
+                    state,
+                    attacking_side,
+                    branch_ins,
+                    hit_count,
+                    halve_first_hit,
+                    does_damage,
+                    branch_damage,
+                    choice,
+                    defender_choice,
+                    &mut final_instructions,
+                );
+            }
+        }
+    }
+
+    if state_applied {
+        if let Some(leftover) = base_instructions.take() {
+            state.reverse_instructions(&leftover.instruction_list);
         }
     }
 
@@ -11486,5 +11582,408 @@ mod tests {
     #[cfg(any(feature = "gen4"))]
     fn test_gen4_100_percent_to_wake_after_4_sleep_turn() {
         assert_eq!(1.0, chance_to_wake_up(4));
+    }
+
+    fn make_koraidon_vs_wall_state(
+        koraidon_item: Items,
+        defender_hp: i16,
+        defender_maxhp: i16,
+        defender_def: i16,
+        defender_types: (PokemonType, PokemonType),
+    ) -> State {
+        let mut state = State::default();
+        state.weather.weather_type = Weather::SUN;
+        state.weather.turns_remaining = 5;
+
+        let atk = state.side_one.get_active();
+        atk.attack = 369; // Jolly 252 Atk Koraidon
+        atk.defense = 266;
+        atk.speed = 405;
+        atk.types = (PokemonType::FIGHTING, PokemonType::DRAGON);
+        atk.ability = Abilities::ORICHALCUMPULSE;
+        atk.item = koraidon_item;
+        atk.hp = 342;
+        atk.maxhp = 342;
+
+        let def = state.side_two.get_active();
+        def.hp = defender_hp;
+        def.maxhp = defender_maxhp;
+        def.defense = defender_def;
+        def.types = defender_types;
+        def.ability = Abilities::UNAWARE;
+        def.item = Items::HEAVYDUTYBOOTS;
+        state
+    }
+
+    fn total_damage_to_side_two(ins: &StateInstructions) -> i16 {
+        ins.instruction_list
+            .iter()
+            .filter_map(|i| match i {
+                Instruction::Damage(d) if d.side_ref == SideReference::SideTwo => {
+                    Some(d.damage_amount)
+                }
+                _ => None,
+            })
+            .sum()
+    }
+
+    fn count_side_two_hits(ins: &StateInstructions) -> usize {
+        ins.instruction_list
+            .iter()
+            .filter(|i| matches!(i, Instruction::Damage(d) if d.side_ref == SideReference::SideTwo))
+            .count()
+    }
+
+    fn has_scaleshot_boosts(ins: &StateInstructions) -> bool {
+        let def_drop = ins.instruction_list.iter().any(|i| {
+            matches!(
+                i,
+                Instruction::Boost(b)
+                    if b.side_ref == SideReference::SideOne
+                        && b.stat == PokemonBoostableStat::Defense
+                        && b.amount == -1
+            )
+        });
+        let spe_boost = ins.instruction_list.iter().any(|i| {
+            matches!(
+                i,
+                Instruction::Boost(b)
+                    if b.side_ref == SideReference::SideOne
+                        && b.stat == PokemonBoostableStat::Speed
+                        && b.amount == 1
+            )
+        });
+        let boost_count = ins
+            .instruction_list
+            .iter()
+            .filter(|i| matches!(i, Instruction::Boost(b) if b.side_ref == SideReference::SideOne))
+            .count();
+        def_drop && spe_boost && boost_count == 2
+    }
+
+    #[test]
+    fn test_loaded_dice_scaleshot_branches_4_and_5_hits_at_real_bp() {
+        // Full-HP Skeledirge (248 HP / 248+ Def Bold -> 411 HP, 327 Def).
+        let mut state = make_koraidon_vs_wall_state(
+            Items::LOADEDDICE,
+            411,
+            411,
+            327,
+            (PokemonType::FIRE, PokemonType::GHOST),
+        );
+        let mut choice = MOVES.get(&Choices::SCALESHOT).unwrap().clone();
+        choice.accuracy = 100.0;
+        let defender_choice = Choice::default();
+        let mut out = Vec::new();
+
+        generate_instructions_from_move(
+            &mut state,
+            &mut choice,
+            &defender_choice,
+            SideReference::SideOne,
+            StateInstructions::default(),
+            &mut out,
+            true,
+        );
+
+        let total_pct: f32 = out.iter().map(|i| i.percentage).sum();
+        assert!((total_pct - 100.0).abs() < 0.01, "total_pct={}", total_pct);
+
+        // Expect exact 50% 4-hit and 50% 5-hit (each split into non-crit 23/24 and crit 1/24).
+        let pct_4: f32 = out
+            .iter()
+            .filter(|i| count_side_two_hits(i) == 4)
+            .map(|i| i.percentage)
+            .sum();
+        let pct_5: f32 = out
+            .iter()
+            .filter(|i| count_side_two_hits(i) == 5)
+            .map(|i| i.percentage)
+            .sum();
+        assert!((pct_4 - 50.0).abs() < 0.01, "pct_4={}", pct_4);
+        assert!((pct_5 - 50.0).abs() < 0.01, "pct_5={}", pct_5);
+
+        // Verify real 1.0x BP damage per hit (45 avg -> 180 on 4h, 225 on 5h), NOT old 1.125x hack.
+        let mut non_crit_totals: Vec<i16> = out
+            .iter()
+            .filter(|i| i.percentage > 40.0)
+            .map(total_damage_to_side_two)
+            .collect();
+        non_crit_totals.sort();
+        assert_eq!(non_crit_totals, vec![180, 225]);
+
+        for ins in &out {
+            assert!(
+                has_scaleshot_boosts(ins),
+                "expected single -1 Def / +1 Spe on branch: {:?}",
+                ins.instruction_list
+            );
+        }
+    }
+
+    #[test]
+    fn test_loaded_dice_scaleshot_g14_52_8_pct_skeledirge_ko_branch() {
+        // G14 T22: 217/411 (52.8%) Skeledirge vs Jolly Loaded Dice Koraidon Scale Shot in Sun.
+        let mut state = make_koraidon_vs_wall_state(
+            Items::LOADEDDICE,
+            217,
+            411,
+            327,
+            (PokemonType::FIRE, PokemonType::GHOST),
+        );
+        let mut choice = MOVES.get(&Choices::SCALESHOT).unwrap().clone();
+        choice.accuracy = 100.0;
+        let defender_choice = Choice::default();
+        let mut out = Vec::new();
+
+        generate_instructions_from_move(
+            &mut state,
+            &mut choice,
+            &defender_choice,
+            SideReference::SideOne,
+            StateInstructions::default(),
+            &mut out,
+            true,
+        );
+
+        let ko_pct: f32 = out
+            .iter()
+            .filter(|i| total_damage_to_side_two(i) >= 217)
+            .map(|i| i.percentage)
+            .sum();
+        // Old 1.125x hack saw ~6.25% non-crit KO; true 4h/5h branching sees ~40-50% KO.
+        assert!(
+            ko_pct > 35.0 && ko_pct < 55.0,
+            "expected realistic ~40-50% KO at 52.8% HP, got {}%", ko_pct
+        );
+        for ins in &out {
+            assert!(has_scaleshot_boosts(ins));
+        }
+    }
+
+    #[test]
+    fn test_loaded_dice_scaleshot_g10_45_5_pct_skeledirge_ko_branch() {
+        // E33.6-G10 T07: 187/411 (45.5%) Skeledirge vs Jolly Loaded Dice Koraidon Scale Shot.
+        let mut state = make_koraidon_vs_wall_state(
+            Items::LOADEDDICE,
+            187,
+            411,
+            327,
+            (PokemonType::FIRE, PokemonType::GHOST),
+        );
+        let mut choice = MOVES.get(&Choices::SCALESHOT).unwrap().clone();
+        choice.accuracy = 100.0;
+        let defender_choice = Choice::default();
+        let mut out = Vec::new();
+
+        generate_instructions_from_move(
+            &mut state,
+            &mut choice,
+            &defender_choice,
+            SideReference::SideOne,
+            StateInstructions::default(),
+            &mut out,
+            true,
+        );
+
+        let ko_pct: f32 = out
+            .iter()
+            .filter(|i| total_damage_to_side_two(i) >= 187)
+            .map(|i| i.percentage)
+            .sum();
+        let five_hit_survive: f32 = out
+            .iter()
+            .filter(|i| count_side_two_hits(i) == 5 && total_damage_to_side_two(i) < 187)
+            .map(|i| i.percentage)
+            .sum();
+        assert_eq!(five_hit_survive, 0.0, "5-hit must always KO 187 HP");
+        assert!(ko_pct > 55.0 && ko_pct < 85.0, "ko_pct={}", ko_pct);
+        for ins in &out {
+            assert!(has_scaleshot_boosts(ins));
+        }
+    }
+
+    #[test]
+    fn test_loaded_dice_scaleshot_dondozo_per_hit_matches_calc() {
+        // Dondozo (252 HP / 252+ Def Impish -> 504 HP, 361 Def).
+        let mut state = make_koraidon_vs_wall_state(
+            Items::LOADEDDICE,
+            504,
+            504,
+            361,
+            (PokemonType::WATER, PokemonType::TYPELESS),
+        );
+        let mut choice = MOVES.get(&Choices::SCALESHOT).unwrap().clone();
+        choice.accuracy = 100.0;
+        let defender_choice = Choice::default();
+        let mut out = Vec::new();
+
+        generate_instructions_from_move(
+            &mut state,
+            &mut choice,
+            &defender_choice,
+            SideReference::SideOne,
+            StateInstructions::default(),
+            &mut out,
+            true,
+        );
+
+        let mut non_crit_totals: Vec<i16> = out
+            .iter()
+            .filter(|i| i.percentage > 40.0)
+            .map(total_damage_to_side_two)
+            .collect();
+        non_crit_totals.sort();
+        // Per-hit avg = floor(45 * 0.925) = 41 -> 4*41=164, 5*41=205.
+        assert_eq!(non_crit_totals, vec![164, 205]);
+    }
+
+    #[test]
+    fn test_loaded_dice_scaleshot_collapses_guaranteed_4hit_ko() {
+        let mut state = make_koraidon_vs_wall_state(
+            Items::LOADEDDICE,
+            100,
+            411,
+            327,
+            (PokemonType::FIRE, PokemonType::GHOST),
+        );
+        let mut choice = MOVES.get(&Choices::SCALESHOT).unwrap().clone();
+        choice.accuracy = 100.0;
+        let defender_choice = Choice::default();
+        let mut out = Vec::new();
+
+        generate_instructions_from_move(
+            &mut state,
+            &mut choice,
+            &defender_choice,
+            SideReference::SideOne,
+            StateInstructions::default(),
+            &mut out,
+            true,
+        );
+
+        assert_eq!(out.len(), 1);
+        assert!((out[0].percentage - 100.0).abs() < 0.01);
+        assert_eq!(total_damage_to_side_two(&out[0]), 100);
+        assert!(has_scaleshot_boosts(&out[0]));
+    }
+
+    #[test]
+    fn test_non_loaded_dice_scaleshot_ko_branches_2_3_4_5() {
+        // Life Orb Koraidon vs 217/411 Skeledirge: 2h/3h survive non-crit, 4h splits, 5h KOs.
+        let mut state = make_koraidon_vs_wall_state(
+            Items::LIFEORB,
+            217,
+            411,
+            327,
+            (PokemonType::FIRE, PokemonType::GHOST),
+        );
+        let mut choice = MOVES.get(&Choices::SCALESHOT).unwrap().clone();
+        choice.accuracy = 100.0;
+        let defender_choice = Choice::default();
+        let mut out = Vec::new();
+
+        generate_instructions_from_move(
+            &mut state,
+            &mut choice,
+            &defender_choice,
+            SideReference::SideOne,
+            StateInstructions::default(),
+            &mut out,
+            true,
+        );
+
+        let total_pct: f32 = out.iter().map(|i| i.percentage).sum();
+        assert!((total_pct - 100.0).abs() < 0.01, "total_pct={}", total_pct);
+
+        for (hits, expected_pct) in [(2, 35.0), (3, 35.0)] {
+            let pct: f32 = out
+                .iter()
+                .filter(|i| count_side_two_hits(i) == hits)
+                .map(|i| i.percentage)
+                .sum();
+            assert!(
+                (pct - expected_pct).abs() < 0.01,
+                "hits={} expected={} got={}", hits, expected_pct, pct
+            );
+        }
+        // On the 5h branch, 4 * avg(58) = 232 >= 217 already KOs on hit 4, so both 4h & 5h
+        // record 4 landed hits and sum to 15% + 15% = 30%.
+        let pct_4plus: f32 = out
+            .iter()
+            .filter(|i| count_side_two_hits(i) >= 4)
+            .map(|i| i.percentage)
+            .sum();
+        assert!((pct_4plus - 30.0).abs() < 0.01, "pct_4plus={}", pct_4plus);
+
+        let ko_pct: f32 = out
+            .iter()
+            .filter(|i| total_damage_to_side_two(i) >= 217)
+            .map(|i| i.percentage)
+            .sum();
+        assert!(ko_pct > 25.0 && ko_pct < 38.0, "ko_pct={}", ko_pct);
+        for ins in &out {
+            assert!(has_scaleshot_boosts(ins));
+        }
+    }
+
+    #[test]
+    fn test_non_loaded_dice_two_to_five_skips_extra_branches_when_no_ko_possible() {
+        let mut state = make_koraidon_vs_wall_state(
+            Items::LIFEORB,
+            411,
+            411,
+            327,
+            (PokemonType::FIRE, PokemonType::GHOST),
+        );
+        let mut choice = MOVES.get(&Choices::SCALESHOT).unwrap().clone();
+        choice.accuracy = 100.0;
+        let defender_choice = Choice::default();
+        let mut out = Vec::new();
+
+        generate_instructions_from_move(
+            &mut state,
+            &mut choice,
+            &defender_choice,
+            SideReference::SideOne,
+            StateInstructions::default(),
+            &mut out,
+            true,
+        );
+
+        assert!(
+            out.iter().all(|i| count_side_two_hits(i) == 3),
+            "expected unbranched hit_count=3 when 5 max hits cannot KO"
+        );
+    }
+
+    #[test]
+    fn test_loaded_dice_scaleshot_unbranched_uses_expected_4_5_hits() {
+        let mut state = make_koraidon_vs_wall_state(
+            Items::LOADEDDICE,
+            411,
+            411,
+            327,
+            (PokemonType::FIRE, PokemonType::GHOST),
+        );
+        let mut choice = MOVES.get(&Choices::SCALESHOT).unwrap().clone();
+        choice.accuracy = 100.0;
+        let defender_choice = Choice::default();
+        let mut out = Vec::new();
+
+        generate_instructions_from_move(
+            &mut state,
+            &mut choice,
+            &defender_choice,
+            SideReference::SideOne,
+            StateInstructions::default(),
+            &mut out,
+            false,
+        );
+
+        assert_eq!(out.len(), 1);
+        assert_eq!(count_side_two_hits(&out[0]), 4);
+        let dmg = total_damage_to_side_two(&out[0]);
+        assert!(dmg > 190 && dmg < 215, "expected ~4.5-hit avg dmg (~200), got {}", dmg);
     }
 }
