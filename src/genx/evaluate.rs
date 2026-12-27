@@ -1658,8 +1658,15 @@ fn evaluate_side(side: &Side, opp_side: &Side) -> f32 {
 }
 
 pub fn evaluate(state: &State) -> f32 {
-    evaluate_side(&state.side_one, &state.side_two)
-        - evaluate_side(&state.side_two, &state.side_one)
+    let h = evaluate_side(&state.side_one, &state.side_two)
+        - evaluate_side(&state.side_two, &state.side_one);
+    let blend = super::nnue::nnue_blend();
+    if blend > 0.0 {
+        if let Some(nn_logit) = super::nnue::nnue_eval(state) {
+            return (1.0 - blend) * h + blend * (80.0 * nn_logit);
+        }
+    }
+    h
 }
 
 #[cfg(test)]
