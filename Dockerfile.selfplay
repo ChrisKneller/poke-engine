@@ -2,6 +2,8 @@ FROM rust:1.89-slim AS build
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+COPY data ./data
+COPY poke-engine-py ./poke-engine-py
 RUN RUSTFLAGS="-C target-cpu=x86-64-v3" \
     cargo build --release --bin selfplay --features gen9,terastallization
 
