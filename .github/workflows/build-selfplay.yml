@@ -1,0 +1,36 @@
+name: Build Selfplay Container
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [fix/unaware-ability-ignore]
+    paths:
+      - "Cargo.toml"
+      - "src/bin/selfplay.rs"
+      - "src/genx/nnue.rs"
+      - "selfplay/**"
+      - "Dockerfile.selfplay"
+      - ".github/workflows/build-selfplay.yml"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.selfplay
+          push: true
+          tags: |
+            ghcr.io/chriskneller/poke-engine-selfplay:latest
+            ghcr.io/chriskneller/poke-engine-selfplay:${{ github.sha }}

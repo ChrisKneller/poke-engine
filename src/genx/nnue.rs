@@ -11,9 +11,178 @@ use std::str::FromStr;
 use std::sync::OnceLock;
 
 const MAGIC_V3: &[u8; 8] = b"NNUEV3\0\0";
-const MON_DENSE: usize = 24;
-const SIDE_COND: usize = 13;
-const FIELD_DIM: usize = 9;
+pub const MON_DENSE: usize = 24;
+pub const SIDE_COND: usize = 13;
+pub const FIELD_DIM: usize = 9;
+
+#[derive(Clone, Debug)]
+pub struct V3RawFeatures {
+    pub s1_sp: [i16; 6],
+    pub s2_sp: [i16; 6],
+    pub s1_tera: [u8; 6],
+    pub s2_tera: [u8; 6],
+    pub s1_num: [[f32; MON_DENSE]; 6],
+    pub s2_num: [[f32; MON_DENSE]; 6],
+    pub s1_cond: [f32; SIDE_COND],
+    pub s2_cond: [f32; SIDE_COND],
+    pub field: [f32; FIELD_DIM],
+}
+
+#[inline]
+fn extract_side_raw(
+    side: &Side,
+    sp_out: &mut [i16; 6],
+    tera_out: &mut [u8; 6],
+    nums: &mut [[f32; MON_DENSE]; 6],
+    cond: &mut [f32; SIDE_COND],
+) {
+    let act_idx = side.active_index as usize;
+    let mut any_tera = false;
+    let mut alive_cnt = 0.0f32;
+    let mut hp_sum = 0.0f32;
+    let mut act_hp = 0.0f32;
+
+    let vols = &side.volatile_statuses;
+    let has_sub = vols.contains(&PokemonVolatileStatus::SUBSTITUTE);
+    let has_taunt = vols.contains(&PokemonVolatileStatus::TAUNT);
+    let has_encore = vols.contains(&PokemonVolatileStatus::ENCORE);
+    let has_trapped = vols.contains(&PokemonVolatileStatus::PARTIALLYTRAPPED)
+        || vols.contains(&PokemonVolatileStatus::TRAPPED);
+    let has_seed = vols.contains(&PokemonVolatileStatus::LEECHSEED);
+    let has_salt = vols.contains(&PokemonVolatileStatus::SALTCURE);
+
+    let atk_b = side.attack_boost as f32 / 6.0;
+    let def_b = side.defense_boost as f32 / 6.0;
+    let spa_b = side.special_attack_boost as f32 / 6.0;
+    let spd_b = side.special_defense_boost as f32 / 6.0;
+    let spe_b = side.speed_boost as f32 / 6.0;
+    let acc_b = side.accuracy_boost as f32 / 6.0;
+
+    for (slot, pkmn) in side.pokemon.pkmn.iter().enumerate() {
+        let hp_f = if pkmn.maxhp > 0 && pkmn.hp > 0 {
+            (pkmn.hp as f32 / pkmn.maxhp as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let alive = hp_f > 0.0;
+        let is_act = slot == act_idx;
+        if pkmn.terastallized {
+            any_tera = true;
+        }
+        if alive {
+            alive_cnt += 1.0;
+        }
+        hp_sum += hp_f;
+        if is_act {
+            act_hp = hp_f;
+        }
+
+        sp_out[slot] = pkmn.id as i16;
+        tera_out[slot] = if pkmn.terastallized {
+            pkmn.tera_type as u8
+        } else {
+            0
+        };
+
+        let mut rec_spent = 0i8;
+        for mv in pkmn.moves.into_iter() {
+            let base_pp = recovery_base_pp(mv.id);
+            if base_pp > 0 {
+                let spent = (base_pp - mv.pp).max(0);
+                if spent > rec_spent {
+                    rec_spent = spent;
+                }
+            }
+        }
+
+        let n = &mut nums[slot];
+        n[0] = hp_f;
+        n[1] = hp_f * hp_f;
+        n[2] = if alive { 1.0 } else { 0.0 };
+        n[3] = if is_act { 1.0 } else { 0.0 };
+        n[4] = if pkmn.terastallized { 1.0 } else { 0.0 };
+        match pkmn.status {
+            PokemonStatus::BURN => n[5] = 1.0,
+            PokemonStatus::PARALYZE => n[6] = 1.0,
+            PokemonStatus::SLEEP => n[7] = 1.0,
+            PokemonStatus::POISON => n[8] = 1.0,
+            PokemonStatus::TOXIC => n[9] = 1.0,
+            PokemonStatus::FREEZE => n[10] = 1.0,
+            PokemonStatus::NONE => {}
+        }
+        if is_act {
+            n[11] = atk_b;
+            n[12] = def_b;
+            n[13] = spa_b;
+            n[14] = spd_b;
+            n[15] = spe_b;
+            n[16] = acc_b;
+            n[17] = if has_sub { 1.0 } else { 0.0 };
+            n[18] = if has_taunt { 1.0 } else { 0.0 };
+            n[19] = if has_encore { 1.0 } else { 0.0 };
+            n[20] = if has_trapped { 1.0 } else { 0.0 };
+            n[21] = if has_seed { 1.0 } else { 0.0 };
+            n[22] = if has_salt { 1.0 } else { 0.0 };
+        }
+        n[23] = (rec_spent as f32 / 8.0).min(1.0);
+    }
+
+    let sc = &side.side_conditions;
+    *cond = [
+        if sc.stealth_rock > 0 { 1.0 } else { 0.0 },
+        (sc.spikes.clamp(0, 3) as f32) / 3.0,
+        (sc.toxic_spikes.clamp(0, 2) as f32) / 2.0,
+        if sc.sticky_web > 0 { 1.0 } else { 0.0 },
+        if sc.reflect > 0 { 1.0 } else { 0.0 },
+        if sc.light_screen > 0 { 1.0 } else { 0.0 },
+        if sc.aurora_veil > 0 { 1.0 } else { 0.0 },
+        if any_tera { 0.0 } else { 1.0 },
+        alive_cnt / 6.0,
+        hp_sum / 6.0,
+        act_hp,
+        if side.wish.0 > 0 && side.wish.1 > 0 { 1.0 } else { 0.0 },
+        if sc.tailwind > 0 { 1.0 } else { 0.0 },
+    ];
+}
+
+#[inline]
+fn extract_field_raw(state: &State, field: &mut [f32; FIELD_DIM]) {
+    match state.get_weather() {
+        Weather::SUN | Weather::HARSHSUN => field[0] = 1.0,
+        Weather::RAIN | Weather::HEAVYRAIN => field[1] = 1.0,
+        Weather::SAND => field[2] = 1.0,
+        Weather::SNOW | Weather::HAIL => field[3] = 1.0,
+        _ => {}
+    }
+    match state.get_terrain() {
+        Terrain::ELECTRICTERRAIN => field[4] = 1.0,
+        Terrain::GRASSYTERRAIN => field[5] = 1.0,
+        Terrain::MISTYTERRAIN => field[6] = 1.0,
+        Terrain::PSYCHICTERRAIN => field[7] = 1.0,
+        Terrain::NONE => {}
+    }
+    if state.trick_room.active {
+        field[8] = 1.0;
+    }
+}
+
+pub fn extract_v3_features(state: &State) -> V3RawFeatures {
+    let mut f = V3RawFeatures {
+        s1_sp: [0; 6],
+        s2_sp: [0; 6],
+        s1_tera: [0; 6],
+        s2_tera: [0; 6],
+        s1_num: [[0.0; MON_DENSE]; 6],
+        s2_num: [[0.0; MON_DENSE]; 6],
+        s1_cond: [0.0; SIDE_COND],
+        s2_cond: [0.0; SIDE_COND],
+        field: [0.0; FIELD_DIM],
+    };
+    extract_side_raw(&state.side_one, &mut f.s1_sp, &mut f.s1_tera, &mut f.s1_num, &mut f.s1_cond);
+    extract_side_raw(&state.side_two, &mut f.s2_sp, &mut f.s2_tera, &mut f.s2_num, &mut f.s2_cond);
+    extract_field_raw(state, &mut f.field);
+    f
+}
 
 const MAX_MON_IN: usize = 64;
 const MAX_MON_H: usize = 64;
@@ -367,115 +536,21 @@ impl NnueModel {
 
     #[inline]
     fn extract_side(&self, side: &Side, out: &mut [f32; MAX_SIDE_H]) {
+        let mut raw_sp = [0i16; 6];
+        let mut raw_tera = [0u8; 6];
+        let mut nums = [[0.0f32; MON_DENSE]; 6];
+        let mut cond = [0.0f32; SIDE_COND];
+        extract_side_raw(side, &mut raw_sp, &mut raw_tera, &mut nums, &mut cond);
+
         let mut sps = [0usize; 6];
         let mut teras = [0usize; 6];
-        let mut nums = [[0.0f32; MON_DENSE]; 6];
-        let act_idx = side.active_index as usize;
-        let mut any_tera = false;
-        let mut alive_cnt = 0.0f32;
-        let mut hp_sum = 0.0f32;
-        let mut act_hp = 0.0f32;
-
-        let vols = &side.volatile_statuses;
-        let has_sub = vols.contains(&PokemonVolatileStatus::SUBSTITUTE);
-        let has_taunt = vols.contains(&PokemonVolatileStatus::TAUNT);
-        let has_encore = vols.contains(&PokemonVolatileStatus::ENCORE);
-        let has_trapped = vols.contains(&PokemonVolatileStatus::PARTIALLYTRAPPED)
-            || vols.contains(&PokemonVolatileStatus::TRAPPED);
-        let has_seed = vols.contains(&PokemonVolatileStatus::LEECHSEED);
-        let has_salt = vols.contains(&PokemonVolatileStatus::SALTCURE);
-
-        let atk_b = side.attack_boost as f32 / 6.0;
-        let def_b = side.defense_boost as f32 / 6.0;
-        let spa_b = side.special_attack_boost as f32 / 6.0;
-        let spd_b = side.special_defense_boost as f32 / 6.0;
-        let spe_b = side.speed_boost as f32 / 6.0;
-        let acc_b = side.accuracy_boost as f32 / 6.0;
-
-        for (slot, pkmn) in side.pokemon.pkmn.iter().enumerate() {
-            let hp_f = if pkmn.maxhp > 0 && pkmn.hp > 0 {
-                (pkmn.hp as f32 / pkmn.maxhp as f32).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let alive = hp_f > 0.0;
-            let is_act = slot == act_idx;
-            if pkmn.terastallized {
-                any_tera = true;
-            }
-            if alive {
-                alive_cnt += 1.0;
-            }
-            hp_sum += hp_f;
-            if is_act {
-                act_hp = hp_f;
-            }
-
-            let sp_k = pkmn.id as i16 as usize;
+        for slot in 0..6 {
+            let sp_k = raw_sp[slot] as usize;
             sps[slot] = self.lut_species.get(sp_k).copied().unwrap_or(0) as usize;
-            if pkmn.terastallized {
-                teras[slot] = self.lut_type[pkmn.tera_type as u8 as usize] as usize;
+            if raw_tera[slot] != 0 {
+                teras[slot] = self.lut_type[(raw_tera[slot] as usize).min(31)] as usize;
             }
-
-            let mut rec_spent = 0i8;
-            for mv in pkmn.moves.into_iter() {
-                let base_pp = recovery_base_pp(mv.id);
-                if base_pp > 0 {
-                    let spent = (base_pp - mv.pp).max(0);
-                    if spent > rec_spent {
-                        rec_spent = spent;
-                    }
-                }
-            }
-
-            let n = &mut nums[slot];
-            n[0] = hp_f;
-            n[1] = hp_f * hp_f;
-            n[2] = if alive { 1.0 } else { 0.0 };
-            n[3] = if is_act { 1.0 } else { 0.0 };
-            n[4] = if pkmn.terastallized { 1.0 } else { 0.0 };
-            match pkmn.status {
-                PokemonStatus::BURN => n[5] = 1.0,
-                PokemonStatus::PARALYZE => n[6] = 1.0,
-                PokemonStatus::SLEEP => n[7] = 1.0,
-                PokemonStatus::POISON => n[8] = 1.0,
-                PokemonStatus::TOXIC => n[9] = 1.0,
-                PokemonStatus::FREEZE => n[10] = 1.0,
-                PokemonStatus::NONE => {}
-            }
-            if is_act {
-                n[11] = atk_b;
-                n[12] = def_b;
-                n[13] = spa_b;
-                n[14] = spd_b;
-                n[15] = spe_b;
-                n[16] = acc_b;
-                n[17] = if has_sub { 1.0 } else { 0.0 };
-                n[18] = if has_taunt { 1.0 } else { 0.0 };
-                n[19] = if has_encore { 1.0 } else { 0.0 };
-                n[20] = if has_trapped { 1.0 } else { 0.0 };
-                n[21] = if has_seed { 1.0 } else { 0.0 };
-                n[22] = if has_salt { 1.0 } else { 0.0 };
-            }
-            n[23] = (rec_spent as f32 / 8.0).min(1.0);
         }
-
-        let sc = &side.side_conditions;
-        let cond = [
-            if sc.stealth_rock > 0 { 1.0 } else { 0.0 },
-            (sc.spikes.clamp(0, 3) as f32) / 3.0,
-            (sc.toxic_spikes.clamp(0, 2) as f32) / 2.0,
-            if sc.sticky_web > 0 { 1.0 } else { 0.0 },
-            if sc.reflect > 0 { 1.0 } else { 0.0 },
-            if sc.light_screen > 0 { 1.0 } else { 0.0 },
-            if sc.aurora_veil > 0 { 1.0 } else { 0.0 },
-            if any_tera { 0.0 } else { 1.0 },
-            alive_cnt / 6.0,
-            hp_sum / 6.0,
-            act_hp,
-            if side.wish.0 > 0 && side.wish.1 > 0 { 1.0 } else { 0.0 },
-            if sc.tailwind > 0 { 1.0 } else { 0.0 },
-        ];
         self.encode_side_raw(&sps, &teras, &nums, &cond, out);
     }
 
@@ -487,23 +562,7 @@ impl NnueModel {
         self.extract_side(&state.side_two, &mut h2);
 
         let mut field = [0.0f32; FIELD_DIM];
-        match state.get_weather() {
-            Weather::SUN | Weather::HARSHSUN => field[0] = 1.0,
-            Weather::RAIN | Weather::HEAVYRAIN => field[1] = 1.0,
-            Weather::SAND => field[2] = 1.0,
-            Weather::SNOW | Weather::HAIL => field[3] = 1.0,
-            _ => {}
-        }
-        match state.get_terrain() {
-            Terrain::ELECTRICTERRAIN => field[4] = 1.0,
-            Terrain::GRASSYTERRAIN => field[5] = 1.0,
-            Terrain::MISTYTERRAIN => field[6] = 1.0,
-            Terrain::PSYCHICTERRAIN => field[7] = 1.0,
-            Terrain::NONE => {}
-        }
-        if state.trick_room.active {
-            field[8] = 1.0;
-        }
+        extract_field_raw(state, &mut field);
         0.5 * (self.score_dir(&h1, &h2, &field) - self.score_dir(&h2, &h1, &field))
     }
 }

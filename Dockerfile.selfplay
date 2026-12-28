@@ -1,0 +1,37 @@
+FROM rust:1.89-slim AS build
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN RUSTFLAGS="-C target-cpu=x86-64-v3" \
+    cargo build --release --bin selfplay --features gen9,terastallization
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl gzip && \
+    rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=build /build/target/release/selfplay /usr/local/bin/selfplay
+COPY selfplay/value_nnue_v3.bin /app/value_nnue_v3.bin
+COPY selfplay/teams_100.tsv /app/teams_100.tsv
+COPY selfplay/entrypoint.sh /app/entrypoint.sh
+RUN chmod +x /app/entrypoint.sh
+
+# Match live E33.10-77bd925 evaluation flags
+ENV POKE_ENGINE_NNUE_PATH=/app/value_nnue_v3.bin \
+    POKE_ENGINE_NNUE_BLEND=0.15 \
+    POKE_ENGINE_UCB_C=0.85 \
+    POKE_ENGINE_EVAL_ABS_WEIGHT=0.30 \
+    POKE_ENGINE_WISH_EVAL=5.0 \
+    POKE_ENGINE_USED_TERA_PENALTY=-30.0 \
+    POKE_ENGINE_TERA_ALIVE_SCALE=0.6 \
+    POKE_ENGINE_FULL_HP_SHIELD_EVAL=8.0 \
+    POKE_ENGINE_SLOW_SPEED_SCALE=0.5 \
+    POKE_ENGINE_ROOT_MINIMAX_ALPHA=0.35 \
+    POKE_ENGINE_PP_EVAL_SCALE=1.5 \
+    POKE_ENGINE_HP_CONCAVITY=0.35 \
+    POKE_ENGINE_ALIVE_BONUS=30.0 \
+    POKE_ENGINE_LOW_REC_PP_CLIFF=1.0 \
+    POKE_ENGINE_PARALYZE_RECOVERY_SURCHARGE=-15.0 \
+    POKE_ENGINE_REGENERATOR_EVAL=0.0
+
+ENTRYPOINT ["/app/entrypoint.sh"]
